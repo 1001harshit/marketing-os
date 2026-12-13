@@ -622,15 +622,15 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             base.update(overrides)
             return argparse.Namespace(**base)
 
-        # Social/Instagram-only brand (no website, no phone) passes cleanly!
-        onboard_brand.validate_required_onboarding_fields(_mk_args())
+        # Creative-only brand (no website, no instagram, no phone yet) passes cleanly!
+        onboard_brand.validate_required_onboarding_fields(_mk_args(website="", instagram="", phone=""))
 
         # Any missing, invalid, or placeholder field raises ValueError (zero silent defaults)
         for bad in (
             {"brand_name": "Your Brand"},
             {"website": "https://example-brand.com"},
+            {"instagram": "@your_brand"},
             {"phone": "+1 555-010-0000"},
-            {"website": "", "instagram": "", "phone": ""},
             {"country_iso2": ""},
             {"calling_code": ""},
             {"timezone": ""},

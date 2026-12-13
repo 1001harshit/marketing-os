@@ -213,9 +213,6 @@ def validate_required_onboarding_fields(args: argparse.Namespace) -> None:
     if phone_raw in PLACEHOLDER_PHONES:
         missing.append("--phone (placeholder '+1 555-010-0000' refused; pass real phone or leave blank)")
 
-    if not website and not ig_raw and not phone_raw:
-        missing.append("at least one brand channel (--website OR --instagram OR --phone)")
-
     if not re.match(r"^[A-Za-z]{2}$", (args.country_iso2 or "").strip()):
         missing.append("--country-iso2 (2-letter ISO code, e.g. IN, US, GB)")
     if not re.sub(r"\D", "", args.calling_code or ""):

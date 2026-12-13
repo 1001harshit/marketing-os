@@ -753,10 +753,16 @@ def resolve_landing_url(
             if p.get("product_url"):
                 return str(p["product_url"]).strip()
     socials = brand_tokens.get("socials") or {}
-    storefront = str(socials.get("storefront") or socials.get("website") or brand_tokens.get("website") or "").strip()
-    if storefront:
-        return storefront
-    return "https://example-brand.com/collections/all"
+    storefront = str(
+        socials.get("storefront")
+        or socials.get("website")
+        or brand_tokens.get("website")
+        or socials.get("instagram")
+        or brand_tokens.get("instagram")
+        or socials.get("facebook")
+        or ""
+    ).strip()
+    return storefront
 
 
 def build_clean_targeting_spec(
@@ -1257,8 +1263,10 @@ def main() -> None:
         args.primary_text = args.primary_text or f"Discover {args.product_name}."
         args.description = args.description or ""
 
-    # Gate 2: Resolve Landing URL (optional for CTWA WhatsApp-only brands without a website!)
-    landing_url = resolve_landing_url(args.landing_url, args.sku_id, products_data, brand_tokens) if args.type != "CTWA" or args.landing_url else ""
+    # Gate 2: Resolve Landing URL (website required ONLY for LC/PC; optional for CTWA/RC/VC social-only brands!)
+    landing_url = resolve_landing_url(args.landing_url, args.sku_id, products_data, brand_tokens) if (args.type != "CTWA" or args.landing_url) else ""
+    if args.type in {"LC", "PC"} and not landing_url and not args.stage_only:
+        raise ValueError(f"--landing-url (or a configured brand website) is required for {args.type} website campaigns.")
 
     # Gate 3: Store Pricing Gate
     pricing_gate = check_store_pricing_gate()
@@ -1436,7 +1444,7 @@ def main() -> None:
 
     if not args.stage_only:
         for idx, u in enumerate(sorted(set(all_urls_used))):
-            if args.type != "CTWA" or u:
+            if args.type in {"LC", "PC"} or u:
                 assert_not_placeholder(u, field_name=f"landing_or_card_url[{idx}]", expect_url=True)
         assert_not_placeholder(args.headline, field_name="headline", expect_url=False)
         assert_not_placeholder(args.primary_text, field_name="primary_text", expect_url=False)
