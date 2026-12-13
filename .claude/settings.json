@@ -2,6 +2,11 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
     "deny": [
+      "Read(.env)",
+      "Edit(.env)",
+      "Write(.env)",
+      "Edit(brand/compliance_rules.json)",
+      "Write(brand/compliance_rules.json)",
       "Edit(.claude/settings.json)",
       "Write(.claude/settings.json)",
       "Edit(.codex/config.toml)",
@@ -10,6 +15,8 @@
       "Write(ops/approvals.csv)",
       "Edit(scripts/human_gate.py)",
       "Write(scripts/human_gate.py)",
+      "Bash(*.env*)",
+      "Bash(*brand/compliance_rules.json*)",
       "Bash(*.claude/settings.json*)",
       "Bash(*.codex/config.toml*)",
       "Bash(*ops/approvals.csv*)",
@@ -26,6 +33,10 @@
       "Bash(*python -c*)",
       "Bash(*python3 -c*)",
       "Bash(*python -m*)",
+      "Bash(*py -c*)",
+      "Bash(*py -m*)",
+      "Bash(*node -e*)",
+      "Bash(*node --eval*)",
       "Bash(*bash -c*)",
       "Bash(*bash -lc*)",
       "Bash(*sh -c*)"

@@ -6,11 +6,11 @@
   "pricing_bugs": [],
   "duplicate_groups": [],
   "store_unit_economics": {
-    "gross_margin_pct": 65.0,
-    "default_shipping_cost": 5.0,
-    "target_rto_pct": 10.0,
-    "target_cpa": 18.0,
-    "target_cost_per_chat": 2.5,
+    "gross_margin_pct": null,
+    "default_shipping_cost": null,
+    "target_rto_pct": null,
+    "target_cpa": null,
+    "target_cost_per_chat": null,
     "min_purchases_for_win": 3,
     "min_clicks_for_leak": 30
   },
@@ -27,9 +27,9 @@
       ],
       "description": "Flagship everyday care formula crafted with gentle, high-performing botanicals and clean active ingredients for visible daily nourishment without harsh additives.",
       "unit_economics": {
-        "cogs": 7.5,
-        "shipping_cost": 4.5,
-        "rto_pct": 10.0
+        "cogs": null,
+        "shipping_cost": null,
+        "rto_pct": null
       },
       "variants": [
         {
@@ -38,7 +38,7 @@
           "sku": "SKU-001-200",
           "price": 29.0,
           "compare_at_price": 39.0,
-          "cogs": 7.5,
+          "cogs": null,
           "is_pricing_bug": false
         },
         {
@@ -47,7 +47,7 @@
           "sku": "SKU-001-500",
           "price": 59.0,
           "compare_at_price": 79.0,
-          "cogs": 13.0,
+          "cogs": null,
           "is_pricing_bug": false
         }
       ],
@@ -67,9 +67,9 @@
       ],
       "description": "Lightweight daily cleanser designed to cleanse thoroughly without stripping natural moisture. Free from sulphates, parabens, and synthetic dyes.",
       "unit_economics": {
-        "cogs": 5.5,
-        "shipping_cost": 4.5,
-        "rto_pct": 10.0
+        "cogs": null,
+        "shipping_cost": null,
+        "rto_pct": null
       },
       "variants": [
         {
@@ -78,7 +78,7 @@
           "sku": "SKU-002-250",
           "price": 24.0,
           "compare_at_price": 30.0,
-          "cogs": 5.5,
+          "cogs": null,
           "is_pricing_bug": false
         }
       ],

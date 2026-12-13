@@ -189,9 +189,33 @@ def compute_onboarding_status() -> Dict[str, Any]:
     }
 
 
+PLACEHOLDER_BRAND_NAMES = {"", "your brand", "acme care", "example brand"}
+PLACEHOLDER_DOMAINS = ("example-brand.com", "your-store.myshopify.com", "yourbrand.com")
+PLACEHOLDER_PHONES = {"+1 555-010-0000", "555-010-0000", "15550100000"}
+
+
 def validate_required_onboarding_fields(args: argparse.Namespace) -> None:
-    """Enforce required brand market & compliance inputs when writing brand_tokens.json (zero silent defaults)."""
+    """Enforce required brand identity, market & compliance inputs (blocks placeholders; allows empty optional channels)."""
     missing: List[str] = []
+    bname = (getattr(args, "brand_name", "") or "").strip()
+    if bname.lower() in PLACEHOLDER_BRAND_NAMES:
+        missing.append("--brand-name (real brand name — placeholder 'Your Brand' is refused)")
+
+    website = (getattr(args, "website", "") or "").strip()
+    if website and any(d in website.lower() for d in PLACEHOLDER_DOMAINS):
+        missing.append("--website (placeholder domain 'example-brand.com' refused; pass real URL or leave blank if social/WhatsApp-only)")
+
+    ig_raw = (getattr(args, "instagram", "") or "").strip()
+    if ig_raw.lower() in {"@your_brand", "your_brand"}:
+        missing.append("--instagram (placeholder '@your_brand' refused; pass real handle or leave blank)")
+
+    phone_raw = (getattr(args, "phone", "") or "").strip()
+    if phone_raw in PLACEHOLDER_PHONES:
+        missing.append("--phone (placeholder '+1 555-010-0000' refused; pass real phone or leave blank)")
+
+    if not website and not ig_raw and not phone_raw:
+        missing.append("at least one brand channel (--website OR --instagram OR --phone)")
+
     if not re.match(r"^[A-Za-z]{2}$", (args.country_iso2 or "").strip()):
         missing.append("--country-iso2 (2-letter ISO code, e.g. IN, US, GB)")
     if not re.sub(r"\D", "", args.calling_code or ""):
@@ -206,7 +230,7 @@ def validate_required_onboarding_fields(args: argparse.Namespace) -> None:
         missing.append("--compliance-category (skincare_haircare|supplements_wellness|food_beverage|apparel_general|saas_digital|other)")
     if missing:
         raise ValueError(
-            "Onboarding refused — missing required fields (zero silent defaults allowed): "
+            "Onboarding refused — missing or placeholder required fields (zero silent defaults allowed): "
             + "; ".join(missing)
             + ". Ask the user in chat for these values and pass them to onboard_brand.py."
         )
@@ -220,17 +244,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Bootstrap or check a brand workspace in Brand Marketing Studio.")
     parser.add_argument("--status", action="store_true", help="Print JSON 6-pillar onboarding readiness status and exit")
     parser.add_argument("--interactive", action="store_true", help="Prompt interactively for brand details (never asks for API keys)")
-    parser.add_argument("--brand-name", default="Your Brand", help="Brand display name")
-    parser.add_argument("--tagline", default="Clean, High-Performance Everyday Essentials", help="Brand tagline")
-    parser.add_argument("--website", default="https://example-brand.com", help="Brand website URL")
-    parser.add_argument("--instagram", default="@your_brand", help="Brand Instagram handle or URL")
+    parser.add_argument("--brand-name", default="", help="Brand display name (REQUIRED — no placeholder)")
+    parser.add_argument("--tagline", default="", help="Optional brand tagline")
+    parser.add_argument("--website", default="", help="Brand website URL (optional if running on Instagram/WhatsApp only)")
+    parser.add_argument("--instagram", default="", help="Brand Instagram handle or URL (optional if website or phone given)")
     parser.add_argument("--facebook", default="", help="Brand Facebook page URL")
     parser.add_argument("--youtube", default="", help="Brand YouTube channel URL")
     parser.add_argument("--pinterest", default="", help="Brand Pinterest profile URL")
     parser.add_argument("--linkedin", default="", help="Brand LinkedIn page URL")
     parser.add_argument("--tiktok", default="", help="Brand TikTok profile URL")
-    parser.add_argument("--phone", default="+1 555-010-0000", help="WhatsApp / Customer support phone")
-    parser.add_argument("--language", default="English", help="Primary brand language/dialect (e.g., English, Hinglish, Bilingual)")
+    parser.add_argument("--phone", default="", help="WhatsApp / Customer support phone (optional unless using WhatsApp)")
+    parser.add_argument("--welcome-coupon", default="", help="Optional welcome discount code (leave blank if none)")
+    parser.add_argument("--language", default="", help="Primary brand language/dialect (e.g., English, Hinglish, Bilingual)")
     parser.add_argument("--signature-symbol", default="", help="Signature brand symbol, seal, or motif description")
     parser.add_argument("--primary-color", "--primary-bg", dest="primary_bg", default="#1E242B", help="Primary dark background hex")
     parser.add_argument("--card-bg", default="#2B3440", help="Card surface background hex")
@@ -366,13 +391,18 @@ def main() -> int:
 
     if not tokens_path.exists() or args.reset_brand or existing_unconfigured:
         validate_required_onboarding_fields(args)
-        ig_handle = args.instagram if args.instagram.startswith("@") else (
-            "@" + args.instagram.rstrip("/").split("/")[-1] if "instagram.com/" in args.instagram else f"@{args.instagram.lstrip('@')}"
-        )
-        ig_url = args.instagram if args.instagram.startswith("http") else f"https://www.instagram.com/{ig_handle.lstrip('@')}"
+        ig_raw = (args.instagram or "").strip()
+        if not ig_raw:
+            ig_handle, ig_url = "", ""
+        else:
+            ig_handle = ig_raw if ig_raw.startswith("@") else (
+                "@" + ig_raw.rstrip("/").split("/")[-1] if "instagram.com/" in ig_raw else f"@{ig_raw.lstrip('@')}"
+            )
+            ig_url = ig_raw if ig_raw.startswith("http") else f"https://www.instagram.com/{ig_handle.lstrip('@')}"
         logo_accent = extract_accent_from_logo(ROOT / "brand" / "assets" / "logo" / "logo_main.png")
         resolved_accent = logo_accent if (logo_accent and args.accent_color == "#D9A441") else args.accent_color
-        web_fonts = detect_and_download_google_fonts(args.website, ROOT / "brand" / "assets" / "fonts") if args.fetch_web_fonts else {}
+        web_fonts = detect_and_download_google_fonts(args.website, ROOT / "brand" / "assets" / "fonts") if (args.fetch_web_fonts and args.website) else {}
+        web_domain = args.website.replace("https://", "").replace("http://", "").strip("/").split("/")[0] if args.website else ""
         tokens = {
             "brand_name": args.brand_name,
             "brand_logotype": args.brand_name,
@@ -410,13 +440,13 @@ def main() -> int:
             "default_country_code": re.sub(r"\D", "", args.calling_code or ""),
             "design_style": args.design_style,
             "signature_symbol": args.signature_symbol,
-            "email": f"hello@{args.website.replace('https://', '').replace('http://', '').strip('/').split('/')[0]}",
+            "email": f"hello@{web_domain}" if web_domain else "",
             "whatsapp_phone": args.phone,
             "phone_whatsapp": args.phone,
             "currency_symbol": args.currency_symbol.strip(),
             "currency_code": args.currency_code.strip().upper(),
-            "free_shipping_threshold": args.free_shipping_threshold,
-            "welcome_coupon": "WELCOME10",
+            "free_shipping_threshold": args.free_shipping_threshold if args.free_shipping_threshold > 0 else None,
+            "welcome_coupon": (args.welcome_coupon or "").strip(),
             "colors": {
                 "logo_seal_dark": args.seal_black,
                 "brand_accent_gold": resolved_accent,

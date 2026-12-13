@@ -23,8 +23,9 @@ import build_hq  # noqa: E402
 import ops  # noqa: E402
 
 ALLOWED_STATIC_ROOTS = ("ops", "outputs", "docs", "brand/assets")
-# Per-boot in-memory CSRF nonce & verified human approval set (never written to disk)
+# Per-boot in-memory CSRF nonce, HttpOnly browser session cookie, & verified human approval set (never written to disk)
 BOOT_CSRF_TOKEN = secrets.token_urlsafe(32)
+BOOT_SESSION_COOKIE = secrets.token_urlsafe(32)
 VERIFIED_HUMAN_APPROVALS: set[str] = set()
 
 
@@ -99,6 +100,8 @@ class HQHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
+        if parsed == "/ops/hq.html":
+            self.send_header("Set-Cookie", f"hq_session={BOOT_SESSION_COOKIE}; HttpOnly; SameSite=Strict; Path=/")
         self.end_headers()
         self.wfile.write(data)
 
@@ -108,8 +111,18 @@ class HQHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "Unknown endpoint"})
             return
         csrf = (self.headers.get("X-HQ-CSRF") or "").strip()
-        if not csrf or not secrets.compare_digest(csrf, BOOT_CSRF_TOKEN):
-            self._send_json(403, {"ok": False, "error": "Missing or invalid browser CSRF token. Reload /ops/hq.html in your browser."})
+        raw_cookie = self.headers.get("Cookie") or ""
+        cookies = dict(
+            part.strip().split("=", 1) for part in raw_cookie.split(";") if "=" in part
+        )
+        sess_cookie = (cookies.get("hq_session") or "").strip()
+        if (
+            not csrf
+            or not secrets.compare_digest(csrf, BOOT_CSRF_TOKEN)
+            or not sess_cookie
+            or not secrets.compare_digest(sess_cookie, BOOT_SESSION_COOKIE)
+        ):
+            self._send_json(403, {"ok": False, "error": "Missing or invalid browser session/CSRF token. Reload /ops/hq.html in your browser."})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))

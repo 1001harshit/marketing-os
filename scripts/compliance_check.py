@@ -158,18 +158,23 @@ def check_sku_claims(
         return []
     sku_blob = (str(sku.get("title") or "") + " " + str(sku.get("description") or "") + " " + " ".join(sku.get("tags") or [])).lower()
     checks = [
-        ("vegan", r"\b100%\s+vegan\b|\bcertified\s+vegan\b"),
-        ("organic", r"\bcertified\s+organic\b|\b100%\s+organic\b"),
-        ("spf", r"\bspf\s*\d+\b"),
+        ("vegan", r"\b100%\s+vegan\b|\bcertified\s+vegan\b", "needs_evidence"),
+        ("organic", r"\bcertified\s+organic\b|\b100%\s+organic\b", "needs_evidence"),
+        ("spf", r"\bspf\s*\d+\b", "needs_evidence"),
+        ("sulfate-free", r"\bsulph?ate[\s\-]+free\b", "advisory"),
+        ("paraben-free", r"\bparaben[\s\-]+free\b", "advisory"),
+        ("cruelty-free", r"\bcruelty[\s\-]+free\b", "advisory"),
+        ("gluten-free", r"\bgluten[\s\-]+free\b", "advisory"),
+        ("fragrance-free", r"\bfragrance[\s\-]+free\b", "advisory"),
     ]
     issues: List[Dict[str, str]] = []
     for raw in _as_str_list(texts):
-        for attr, pat in checks:
-            if re.search(pat, raw or "", flags=re.IGNORECASE) and attr not in sku_blob:
+        for attr, pat, tier in checks:
+            if re.search(pat, raw or "", flags=re.IGNORECASE) and attr not in sku_blob and attr.replace("-", " ") not in sku_blob:
                 issues.append(
                     {
-                        "tier": "needs_evidence",
-                        "id": f"SKU_MISMATCH_{attr.upper()}",
+                        "tier": tier,
+                        "id": f"SKU_MISMATCH_{attr.upper().replace('-', '_')}",
                         "reason": f"Copy claims '{attr}' but SKU '{sku_id}' description/tags in brand/products.json do not mention '{attr}'.",
                         "safer_alternative": f"Verify '{attr}' on SKU packaging before claiming it.",
                         "snippet": (raw or "")[:140],
@@ -196,16 +201,18 @@ def assert_copy_compliant(
             f"Compliance category is required for {context} (no silent 'skincare_haircare' default). "
             "Set your industry category during onboarding (onboard_brand.py --compliance-category <cat>) or pass --category."
         )
-    violations = check_copy_compliance(texts, category=resolved_cat)
-    if sku_id:
-        violations.extend(check_sku_claims(texts, sku_id))
+    all_issues = check_copy_compliance(texts, category=resolved_cat)
+    if sku_id and sku_id.lower() not in {"brand-awareness", "general", "brand"}:
+        all_issues.extend(check_sku_claims(texts, sku_id))
+    advisories = [v for v in all_issues if v.get("tier") == "advisory"]
+    violations = [v for v in all_issues if v.get("tier") != "advisory"]
     if not violations:
-        return {"ok": True, "waived": False, "violations": []}
+        return {"ok": True, "waived": False, "violations": [], "advisories": advisories}
 
     has_banned = any(v.get("tier") == "banned" for v in violations)
     if not has_banned and waiver_approval_id and verify_human_waiver(waiver_approval_id, approvals_csv=approvals_csv):
         print(f"[HUMAN COMPLIANCE WAIVER] Proceeding on {context} under human-approved record '{waiver_approval_id}'.")
-        return {"ok": True, "waived": True, "waiver_approval_id": waiver_approval_id, "violations": violations}
+        return {"ok": True, "waived": True, "waiver_approval_id": waiver_approval_id, "violations": violations, "advisories": advisories}
 
     details = "; ".join(
         f"[{v['tier'].upper()}:{v['id']}] {v['reason']}"

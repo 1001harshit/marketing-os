@@ -17,8 +17,9 @@ from typing import Any, Dict, List
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import ops  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
-HQ_HTML = ROOT / "ops" / "hq.html"
+HQ_HTML = studio_paths.HQ_HTML
 
 
 def _esc(val: Any) -> str:
@@ -107,7 +108,8 @@ def _artifact_preview_html(rel_paths: str) -> str:
 
 def build_html() -> str:
     tokens = _load_brand_tokens()
-    brand_name = tokens.get("brand_name") or "Brand Marketing Studio"
+    raw_bname = str(tokens.get("brand_name") or "").strip()
+    brand_name = raw_bname if (raw_bname and raw_bname.lower() != "your brand") else "Studio HQ (Onboarding Pending)"
     colors = tokens.get("colors", {})
     primary = colors.get("primary_dark") or "#1A3C34"
     card_dark = colors.get("card_surface") or "#245247"
@@ -156,6 +158,20 @@ def build_html() -> str:
             for r in open_flags
         )
         rf_html = f'<section class="rf-banner"><h3>🚨 Open Red Flags ({len(open_flags)})</h3>{items_html}</section>'
+
+    # Queued Instagram posts waiting for publish-due-ig (#23)
+    queued_ig_rows = []
+    if studio_paths.SOCIAL_QUEUE_CSV.exists():
+        for srow in ops.read_csv(studio_paths.SOCIAL_QUEUE_CSV):
+            if str(srow.get("approval_status") or "").strip() == "IG_QUEUED_FOR_SCHEDULED_TIME" and not str(srow.get("ig_post_id") or "").strip():
+                queued_ig_rows.append(srow)
+    if queued_ig_rows:
+        ig_items = "".join(
+            f'<div class="rf-row rf-medium"><strong>{_esc(q.get("post_id"))} · Scheduled: {_esc(q.get("scheduled_time"))}</strong> '
+            f'<div class="muted">{_esc((q.get("caption") or "")[:120])} — <em>Action:</em> Run <code>publish-due-ig</code> when due.</div></div>'
+            for q in queued_ig_rows
+        )
+        rf_html += f'<section class="rf-banner"><h3>⏰ Queued Instagram Posts ({len(queued_ig_rows)})</h3>{ig_items}</section>'
 
     inbox_cards = []
     for a in pending_aprs:

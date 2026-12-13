@@ -56,8 +56,14 @@ def _parse_iso_utc(ts_str: str) -> Optional[datetime]:
 
 
 def verify_via_live_hq(target_id: str, hq_url: str = "") -> bool:
-    """Ask the running Local HQ server (`127.0.0.1:8765`) whether a human approved `target_id` in browser."""
-    base = (hq_url or os.environ.get("BRAND_HQ_URL") or "http://127.0.0.1:8765").rstrip("/")
+    """Ask the running Local HQ server (`127.0.0.1:8765`) whether a human approved `target_id` in browser.
+
+    Refuses non-loopback URLs (never honors untrusted BRAND_HQ_URL overrides).
+    """
+    base = (hq_url or "http://127.0.0.1:8765").rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return False
     url = f"{base}/api/verify-approval?target={urllib.parse.quote(target_id)}"
     try:
         req = urllib.request.Request(url, method="GET")
@@ -76,6 +82,7 @@ def require_single_item_approval(
     *,
     expected_hash: str,
     provided_hash: str = "",
+    approved_at: str = "",
     staged_or_approved_at: str = "",
     max_age_minutes: int = DEFAULT_APPROVAL_TTL_MINUTES,
     hq_url: str = "",
@@ -83,8 +90,8 @@ def require_single_item_approval(
     """Enforce single-item, hash-locked, time-bounded human approval (chat-native, HQ browser, or TTY).
 
     - Rejects comma-separated multi-item IDs.
-    - Requires `provided_hash == expected_hash` (so payload cannot mutate after preview in chat).
-    - Requires `staged_or_approved_at` to be within `max_age_minutes` (prevents stale replays).
+    - Requires `provided_hash == expected_hash` (NEVER prints expected_hash in error messages).
+    - Always requires a valid, non-expired `approved_at` (or `staged_or_approved_at`) timestamp within `max_age_minutes`.
     """
     target_clean = (target_id or "").strip()
     if not target_clean or "," in target_clean:
@@ -99,21 +106,25 @@ def require_single_item_approval(
     if not prov or prov != exp:
         raise HumanApprovalRequiredError(
             f"Content hash mismatch for '{target_clean}' ({action_label}). "
-            f"Preview the exact item in chat first and pass --content-hash {exp}."
+            f"Preview the exact staged item in chat first and pass the matching --content-hash."
         )
 
-    if staged_or_approved_at:
-        ts_dt = _parse_iso_utc(staged_or_approved_at)
-        if ts_dt is None:
-            raise HumanApprovalRequiredError(
-                f"Unparseable approval/staging timestamp '{staged_or_approved_at}' for '{target_clean}'. Re-stage or re-approve."
-            )
-        age_min = (datetime.now(timezone.utc) - ts_dt).total_seconds() / 60.0
-        if age_min > max_age_minutes:
-            raise HumanApprovalRequiredError(
-                f"Approval expired for '{target_clean}' ({age_min:.1f} min old > {max_age_minutes} min TTL). "
-                f"Re-preview and re-approve before executing live."
-            )
+    ts_raw = (approved_at or staged_or_approved_at or "").strip()
+    if not ts_raw:
+        raise HumanApprovalRequiredError(
+            f"Missing approval/staging timestamp for '{target_clean}' ({action_label}). Re-stage or re-approve before executing live."
+        )
+    ts_dt = _parse_iso_utc(ts_raw)
+    if ts_dt is None:
+        raise HumanApprovalRequiredError(
+            f"Unparseable approval/staging timestamp '{ts_raw}' for '{target_clean}'. Re-stage or re-approve."
+        )
+    age_min = (datetime.now(timezone.utc) - ts_dt).total_seconds() / 60.0
+    if age_min > max_age_minutes:
+        raise HumanApprovalRequiredError(
+            f"Approval expired for '{target_clean}' ({age_min:.1f} min old > {max_age_minutes} min TTL). "
+            f"Re-preview and re-approve before executing live."
+        )
 
     if verify_via_live_hq(target_clean, hq_url=hq_url):
         return "HQ_BROWSER_VERIFIED"
@@ -121,7 +132,7 @@ def require_single_item_approval(
     if sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty():
         expected_phrase = f"APPROVE {target_clean}"
         sys.stdout.write(
-            f"\n[HUMAN T4 GATE] Confirm {action_label} for '{target_clean}' (hash={exp}).\n"
+            f"\n[HUMAN T4 GATE] Confirm {action_label} for '{target_clean}'.\n"
             f"Type '{expected_phrase}' to proceed (anything else aborts): "
         )
         sys.stdout.flush()
@@ -131,8 +142,8 @@ def require_single_item_approval(
         return "TTY_INTERACTIVE_VERIFIED"
 
     # Chat-native approval path: AI tool permission prompt ("always ask" in .claude/settings.json / Antigravity / Codex)
-    # gated the command execution itself, and exact item ID + content hash + 30-min TTL verified above.
-    return f"CHAT_HASH_VERIFIED:{exp}"
+    # gated the command execution itself, and exact item ID + content hash + TTL verified above.
+    return "CHAT_HASH_VERIFIED"
 
 
 def require_human_approval(target_id: str, action_label: str, hq_url: str = "") -> str:

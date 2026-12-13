@@ -48,7 +48,7 @@ If `Q-MODE == Customize` (or when defining targeting for a new campaign), ask in
 1. `ADS-AUDIENCE` — Target demographic from `brand/AUDIENCE.md` (or Advantage+ Broad).
 2. `ADS-GEO` — Core Target Regions from `brand/AUDIENCE.md` or Nationwide / Broad (`--countries` / `--regions`).
 3. `ADS-PLACEMENTS` — Default `Open to All including Stories` (FB + IG Feed, Reels & Stories; exclude Audience Network).
-4. `ADS-EXCLUSION` — Default `Acquisition Mode: Exclude Website Purchasers (180d) + CAPI Hashed Buyers`.
+4. `ADS-EXCLUSION` — Default `Acquisition Mode: Exclude Website Purchasers (180d)` (pass live `--excluded-audience-ids` for custom audiences configured in Meta Events Manager).
 5. *(Optional)* `ADS-CATALOG` — Only if running a Dynamic Catalog / Product Set campaign.
 
 ---
@@ -82,7 +82,7 @@ If `Q-MODE == Customize` (or when defining targeting for a new campaign), ask in
 Display the complete staged blueprint table:
 - **Campaign Objective, Destination & Optimization Goal** (`CONVERSATIONS` vs `LANDING_PAGE_VIEWS` vs `OFFSITE_CONVERSIONS`)
 - **Daily Budget & Single Focused Ad Set Structure**
-- **Targeting:** Gender, Age bracket, Regions/Countries, Placements (`Open including Stories`), and Past-Buyer Exclusions (`180d Website Purchasers + CAPI`)
+- **Targeting:** Gender, Age bracket, Regions/Countries, Placements (`Open including Stories`), and Past-Buyer Exclusions (`180d Website Purchasers` via `--excluded-audience-ids`)
 - **Creative Pack & Attribution Tags:** Carousel cards + Video Reel + Hero Static, `[Ref: ...]` messaging greeting or `utm_content={{ad.id}}` URL tags
 - **Pre-Launch Blocker Status:** Confirm whether `brand/products.json` has `0` pricing bugs before asking for explicit approval to push the `PAUSED` campaign to Meta Ads Manager.
 

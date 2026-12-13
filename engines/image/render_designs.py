@@ -583,8 +583,13 @@ def render_stat_callout(
     stat_cy = int(h * 0.42)
     stat_h = max(210, int(h * 0.28))
     draw_centered_card(canvas_draw := draw, left_cx, stat_cy, left_w, stat_h, radius=radius, fill=card_col, outline=accent, width=border_w)
-    stat_big = str(copy.get("stat_value") or copy.get("proof_stat") or "4.8 ★")
-    stat_label = str(copy.get("stat_label") or copy.get("subhead") or "Verified Customer Rating")
+    stat_big = str(copy.get("stat_value") or copy.get("proof_stat") or "").strip()
+    stat_label = str(copy.get("stat_label") or "").strip()
+    if not stat_big or not stat_label:
+        raise ValueError(
+            "stat_callout layout requires real 'stat_value' and 'stat_label' in creative_copy.json "
+            "(never fabricates fake '4.8 ★ Verified Customer Rating' social proof)."
+        )
     draw_centered_text(canvas_draw, left_cx, stat_cy - int(stat_h * 0.18), stat_big[:18], _sized_font(min(84, int(stat_h * 0.34)), bold=True, serif=True, type_scale=tscale), accent)
     draw_centered_text(canvas_draw, left_cx, stat_cy + int(stat_h * 0.22), stat_label[:36], _sized_font(24, bold="semi", type_scale=tscale), text_col)
 
@@ -647,8 +652,9 @@ def render_minimal_poster(
 
     # Top editorial masthead rule + stacked display typography
     top_y = max(safe_top + 34, _scale_y(78, h))
-    brand_tag = (meta.get("brand_name") or "SIGNATURE EDITION").upper()
-    draw.text((margin, top_y), brand_tag[:28], font=_sized_font(22, bold=True, type_scale=tscale), fill=accent, anchor="lm")
+    brand_tag = str(meta.get("brand_name") or "").strip().upper()
+    if brand_tag and brand_tag != "YOUR BRAND":
+        draw.text((margin, top_y), brand_tag[:28], font=_sized_font(22, bold=True, type_scale=tscale), fill=accent, anchor="lm")
     draw.line([(margin, top_y + 28), (w - margin, top_y + 28)], fill=accent, width=max(1, border_w))
 
     hl = copy.get("headline", "")

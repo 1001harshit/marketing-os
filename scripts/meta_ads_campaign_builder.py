@@ -175,8 +175,8 @@ ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 #   - offset 1000: Three-decimal currencies (fils/millimes — sending 100x would under-allocate by 10x)
 #   - offset 100:  Standard two-decimal currencies (INR, USD, GBP, EUR, AED, etc.)
 ZERO_DECIMAL_CURRENCIES = {
-    "BIF", "CLP", "DJF", "GNF", "HUF", "ISK", "JPY", "KMF", "KRW",
-    "MGA", "PYG", "RWF", "TWD", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+    "BIF", "CLP", "COP", "CRC", "DJF", "GNF", "HUF", "IDR", "ISK", "JPY",
+    "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
 }
 THREE_DECIMAL_CURRENCIES = {"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"}
 
@@ -258,10 +258,13 @@ def parse_goals_daily_budget_cap(goals_path: Path = studio_paths.GOALS_MD) -> Tu
         return None, None
     txt = goals_path.read_text(encoding="utf-8", errors="ignore")
     for line in txt.splitlines():
-        if "daily budget cap" not in line.lower():
+        low = line.lower().strip()
+        if "daily budget cap" not in low:
             continue
-        # Ignore template placeholder hints inside italics/e.g.
-        if "unset" in line.lower() or "e.g." in line.lower():
+        # Only skip unfilled template placeholder markers (never skip real lines that include 'e.g.' notes!)
+        if "<" in line and ">" in line and "unset" in low:
+            continue
+        if re.search(r"daily\s+budget\s+cap\s*:?\*?\*?\s*(?:unset|none|null|tbd)\b", low):
             continue
         m = re.search(
             r"Daily\s+Budget\s+Cap\s*:?\*?\*?\s*(?:[₹$£€¥]|Rs\.?)?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([A-Z]{3})\b",
@@ -306,23 +309,21 @@ def resolve_budget_cap(
             )
         return float(m_cap), f"brand_tokens.json ({float(m_cap):g} {m_cur or expected_currency})"
 
-    # 3. Optional override in ops/red_flag_rules.json (only if non-null and currency matches)
+    # 3. Optional override in ops/red_flag_rules.json (fail loudly on corrupt JSON so cap cannot be silently disabled!)
     if rules_path.exists():
         try:
             rules = json.loads(rules_path.read_text(encoding="utf-8"))
-            pm = (rules.get("thresholds") or {}).get("paid_media") or {}
-            r_cap = pm.get("max_daily_spend")
-            r_cur = str(pm.get("currency_code") or "").strip().upper()
-            if r_cap is not None and float(r_cap) > 0:
-                if r_cur and r_cur != expected_currency:
-                    raise ValueError(
-                        f"Budget cap currency mismatch: ops/red_flag_rules.json specifies {r_cap} {r_cur}, but campaign currency is {expected_currency}."
-                    )
-                return float(r_cap), f"ops/red_flag_rules.json ({float(r_cap):g} {r_cur or expected_currency})"
-        except ValueError:
-            raise
-        except Exception:
-            pass
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Corrupt JSON in {rules_path}: {exc}. Fix the rules file before creating campaigns.") from exc
+        pm = (rules.get("thresholds") or {}).get("paid_media") or {}
+        r_cap = pm.get("max_daily_spend")
+        r_cur = str(pm.get("currency_code") or "").strip().upper()
+        if r_cap is not None and float(r_cap) > 0:
+            if r_cur and r_cur != expected_currency:
+                raise ValueError(
+                    f"Budget cap currency mismatch: ops/red_flag_rules.json specifies {r_cap} {r_cur}, but campaign currency is {expected_currency}."
+                )
+            return float(r_cap), f"ops/red_flag_rules.json ({float(r_cap):g} {r_cur or expected_currency})"
 
     return None, "unset (CEO/Strategist campaign budget)"
 
@@ -402,8 +403,11 @@ def create_paused_creative_and_ad(
     story_spec = json.loads(json.dumps(creative_spec.get("object_story_spec") or {}))
     if not story_spec.get("page_id") or str(story_spec.get("page_id")).startswith("<"):
         raise RuntimeError("FB_PAGE_ID must be configured in .env before pushing AdCreatives to Meta.")
-    if str(story_spec.get("instagram_actor_id") or "").startswith("<"):
-        story_spec.pop("instagram_actor_id", None)
+    # Use Meta Graph API v22+ instagram_user_id (migrating deprecated instagram_actor_id if present)
+    if "instagram_actor_id" in story_spec and "instagram_user_id" not in story_spec:
+        story_spec["instagram_user_id"] = story_spec.pop("instagram_actor_id")
+    if str(story_spec.get("instagram_user_id") or "").startswith("<"):
+        story_spec.pop("instagram_user_id", None)
 
     cr_data: Dict[str, Any] = {
         "name": creative_spec.get("name", f"Creative_{fmt}"),
@@ -411,6 +415,13 @@ def create_paused_creative_and_ad(
     }
     if creative_spec.get("url_tags"):
         cr_data["url_tags"] = creative_spec["url_tags"]
+    wa_spec = creative_spec.get("whatsapp_conversation_spec")
+    if wa_spec:
+        cr_data["whatsapp_conversation_spec"] = json.dumps(wa_spec)
+        if isinstance(story_spec.get("link_data"), dict) and wa_spec.get("greeting_text"):
+            story_spec["link_data"].setdefault("page_welcome_message", json.dumps(wa_spec))
+        elif isinstance(story_spec.get("video_data"), dict) and wa_spec.get("greeting_text"):
+            story_spec["video_data"].setdefault("page_welcome_message", json.dumps(wa_spec))
 
     if fmt == "STATIC":
         img_hash = upload_meta_image(ad_account_id, str(creative_spec.get("local_media_path") or ""), token, graph_base)
@@ -1035,7 +1046,7 @@ def build_single_creative_payload(
             "url_tags": url_tags,
             "object_story_spec": {
                 "page_id": page_id or "<FB_PAGE_ID>",
-                "instagram_actor_id": ig_user_id or "<IG_USER_ID>",
+                "instagram_user_id": ig_user_id or "<IG_USER_ID>",
                 "template_data": {
                     "link": landing_url,
                     "message": args.primary_text,
@@ -1076,7 +1087,7 @@ def build_single_creative_payload(
             "whatsapp_conversation_spec": ctwa_greeting_spec,
             "object_story_spec": {
                 "page_id": page_id or "<FB_PAGE_ID>",
-                "instagram_actor_id": ig_user_id or "<IG_USER_ID>",
+                "instagram_user_id": ig_user_id or "<IG_USER_ID>",
                 "link_data": {
                     "link": landing_url,
                     "message": args.primary_text,
@@ -1099,7 +1110,7 @@ def build_single_creative_payload(
             "whatsapp_conversation_spec": ctwa_greeting_spec,
             "object_story_spec": {
                 "page_id": page_id or "<FB_PAGE_ID>",
-                "instagram_actor_id": ig_user_id or "<IG_USER_ID>",
+                "instagram_user_id": ig_user_id or "<IG_USER_ID>",
                 "video_data": {
                     "video_id": "<UPLOADED_VIDEO_ID>",
                     "message": args.primary_text,
@@ -1123,7 +1134,7 @@ def build_single_creative_payload(
         "whatsapp_conversation_spec": ctwa_greeting_spec,
         "object_story_spec": {
             "page_id": page_id or "<FB_PAGE_ID>",
-            "instagram_actor_id": ig_user_id or "<IG_USER_ID>",
+            "instagram_user_id": ig_user_id or "<IG_USER_ID>",
             "link_data": {
                 "image_hash": "<UPLOADED_IMAGE_HASH>",
                 "link": landing_url,
@@ -1144,25 +1155,25 @@ def main() -> None:
     parser.add_argument("--type", required=True, choices=["CTWA", "RC", "VC", "LC", "PC"])
     parser.add_argument("--ad-pack", default="single", choices=["single", "unified_3ad"])
     parser.add_argument("--format", default="static", choices=["static", "video", "carousel", "catalog"])
-    parser.add_argument("--sku-id", default="hero-product-a")
-    parser.add_argument("--product-name", default="Hero Product A")
+    parser.add_argument("--sku-id", default="", help="Optional SKU handle from brand/products.json (omit for brand-awareness / non-product campaigns)")
+    parser.add_argument("--product-name", default="", help="Product or campaign subject name (defaults to brand name for brand-awareness campaigns)")
     parser.add_argument("--daily-budget", "--daily-budget-inr", dest="daily_budget", type=float, default=0.0, help="Daily budget in major currency units decided by CEO/Strategist (REQUIRED — no silent default)")
     parser.add_argument("--currency", default="", help="Explicit ISO-4217 spend currency (e.g. INR, USD, GBP — REQUIRED unless set at onboarding)")
-    parser.add_argument("--media-path", default="outputs/example_campaign/design_1_standard.png")
-    parser.add_argument("--video-media-path", default="outputs/example_campaign/reel_1_simple_motion.mp4")
+    parser.add_argument("--media-path", default="")
+    parser.add_argument("--video-media-path", default="")
     parser.add_argument("--video-thumb-path", default="", help="Optional thumbnail image path for Video AdCreative")
-    parser.add_argument("--static-media-path", default="outputs/example_campaign/design_1_standard.png")
+    parser.add_argument("--static-media-path", default="")
     parser.add_argument("--headline", default="", help="Ad headline (required for live push)")
     parser.add_argument("--primary-text", default="", help="Primary ad text (required for live push)")
     parser.add_argument("--description", default="", help="Link description")
-    parser.add_argument("--landing-url", default="", help="Destination URL (defaults to SKU product_url or brand storefront URL)")
+    parser.add_argument("--landing-url", default="", help="Destination URL (required for website objectives LC/PC; optional for CTWA WhatsApp-only campaigns)")
 
     # Tracking, WhatsApp CTWA & Zero-Price-Mention arguments
     parser.add_argument("--no-price-mention", action="store_true")
     parser.add_argument("--url-tags", default="utm_source=meta&utm_medium=paid&utm_campaign={{campaign.id}}&utm_content={{ad.id}}")
     parser.add_argument("--wa-ref-code", default="WA")
-    parser.add_argument("--wa-greeting", default="Hi! I saw your ad and would like help choosing the right routine.")
-    parser.add_argument("--wa-icebreakers", default="Help me choose a routine|Daily care essentials|Bundle & shipping questions")
+    parser.add_argument("--wa-greeting", default="", help="WhatsApp greeting text for CTWA ads (required when --type CTWA)")
+    parser.add_argument("--wa-icebreakers", default="", help="Optional '|'-separated WhatsApp icebreaker buttons for CTWA ads")
     parser.add_argument("--conversion-event", default="PURCHASE", choices=["PURCHASE", "VIEW_CONTENT", "ADD_TO_CART", "INITIATE_CHECKOUT"])
 
     # Catalog & API Staging controls
@@ -1223,15 +1234,31 @@ def main() -> None:
     if budget_cap is None:
         print(f"[BUDGET NOTICE] No global cap in ops/goals.md or brand_tokens.json; using CEO/Strategist campaign budget: {args.daily_budget} {spend_currency}/day.")
 
+    if not args.sku_id:
+        args.sku_id = "brand-awareness"
+    if not args.product_name:
+        sku_match = next(
+            (p for p in products_data.get("products", []) if str(p.get("handle") or "") == args.sku_id or str(p.get("id") or "") == args.sku_id),
+            None,
+        )
+        args.product_name = str((sku_match or {}).get("title") or brand_tokens.get("brand_name") or "").strip()
+        if not args.product_name or args.product_name in {"Your Brand", "Hero Product A"}:
+            if not args.stage_only:
+                raise ValueError("--product-name (or a configured brand_name / SKU) is required for live Meta campaign creation.")
+            args.product_name = "Brand_Campaign"
+
+    if args.type == "CTWA" and not args.wa_greeting and not args.stage_only:
+        raise ValueError("--wa-greeting is required for live CTWA (Click-to-WhatsApp) campaigns (no hardcoded skincare greeting).")
+
     if not args.headline or not args.primary_text:
         if not args.stage_only:
             raise ValueError("--headline and --primary-text are required for live Meta campaign creation (no risky default ad copy).")
-        args.headline = args.headline or "Everyday Care Routine"
-        args.primary_text = args.primary_text or "Thoughtfully formulated daily essentials crafted for consistent routines."
-        args.description = args.description or "Simple, transparent everyday care"
+        args.headline = args.headline or f"{args.product_name}"
+        args.primary_text = args.primary_text or f"Discover {args.product_name}."
+        args.description = args.description or ""
 
-    # Gate 2: Resolve Landing URL
-    landing_url = resolve_landing_url(args.landing_url, args.sku_id, products_data, brand_tokens)
+    # Gate 2: Resolve Landing URL (optional for CTWA WhatsApp-only brands without a website!)
+    landing_url = resolve_landing_url(args.landing_url, args.sku_id, products_data, brand_tokens) if args.type != "CTWA" or args.landing_url else ""
 
     # Gate 3: Store Pricing Gate
     pricing_gate = check_store_pricing_gate()
@@ -1409,7 +1436,8 @@ def main() -> None:
 
     if not args.stage_only:
         for idx, u in enumerate(sorted(set(all_urls_used))):
-            assert_not_placeholder(u, field_name=f"landing_or_card_url[{idx}]", expect_url=True)
+            if args.type != "CTWA" or u:
+                assert_not_placeholder(u, field_name=f"landing_or_card_url[{idx}]", expect_url=True)
         assert_not_placeholder(args.headline, field_name="headline", expect_url=False)
         assert_not_placeholder(args.primary_text, field_name="primary_text", expect_url=False)
 
@@ -1428,6 +1456,7 @@ def main() -> None:
     meta_campaign_id = "STAGED_ONLY"
     meta_adset_id = ""
     created_product_set_id = ""
+    created_product_set_this_run = False
     created_campaign_this_run = False
     created_creative_ids: List[str] = []
     created_ad_ids: List[str] = []
@@ -1482,39 +1511,53 @@ def main() -> None:
             acct_cur = verify_meta_account_currency(ad_account_id, token, spend_currency, graph_base)
             api_execution["verified_meta_account_currency"] = acct_cur
 
-            # Create Product Set INSIDE rollback-protected block AFTER all pre-flight checks succeed
+            # Create Product Set INSIDE rollback-protected block AFTER all pre-flight checks succeed (#20: idempotent reuse!)
+            created_product_set_this_run = False
             if needs_live_product_set_create and staged_product_set is not None:
-                try:
-                    ps_resp = request_with_retry(
-                        "POST",
-                        f"{graph_base}/{catalog_id}/product_sets",
-                        data={"name": staged_product_set["name"], "filter": json.dumps(staged_product_set["filter"]), "access_token": token},
-                        timeout=20,
-                    )
-                    ps_res = ps_resp.json()
-                    if not ps_res.get("id"):
-                        raise RuntimeError(f"Meta Product Set creation failed: {ps_res}")
-                    created_product_set_id = str(ps_res["id"])
-                except AmbiguousDeliveryError:
-                    # Read-only double-check whether Meta created the Product Set before connection dropped (#6)
-                    ps_list = request_with_retry(
-                        "GET",
-                        f"{graph_base}/{catalog_id}/product_sets",
-                        params={"fields": "id,name", "limit": 50, "access_token": token},
-                        timeout=20,
-                    ).json().get("data", [])
-                    hit_ps = next((x for x in ps_list if x.get("name") == staged_product_set["name"] and x.get("id")), None)
-                    if not hit_ps:
-                        raise
-                    created_product_set_id = str(hit_ps["id"])
-                    print(f"[RECONCILED] Found Product Set created before drop -> {created_product_set_id}")
+                existing_ps_list = request_with_retry(
+                    "GET",
+                    f"{graph_base}/{catalog_id}/product_sets",
+                    params={"fields": "id,name", "limit": 100, "access_token": token},
+                    timeout=20,
+                ).json().get("data", [])
+                reused_ps = next((x for x in existing_ps_list if x.get("name") == staged_product_set["name"] and x.get("id")), None)
+                if reused_ps:
+                    created_product_set_id = str(reused_ps["id"])
+                    created_product_set_this_run = False
+                    print(f"[IDEMPOTENCY] Reusing existing Product Set '{staged_product_set['name']}' -> {created_product_set_id}")
+                else:
+                    try:
+                        ps_resp = request_with_retry(
+                            "POST",
+                            f"{graph_base}/{catalog_id}/product_sets",
+                            data={"name": staged_product_set["name"], "filter": json.dumps(staged_product_set["filter"]), "access_token": token},
+                            timeout=20,
+                        )
+                        ps_res = ps_resp.json()
+                        if not ps_res.get("id"):
+                            raise RuntimeError(f"Meta Product Set creation failed: {ps_res}")
+                        created_product_set_id = str(ps_res["id"])
+                    except AmbiguousDeliveryError:
+                        # Only reconcile against names that did NOT exist before this POST
+                        ps_list = request_with_retry(
+                            "GET",
+                            f"{graph_base}/{catalog_id}/product_sets",
+                            params={"fields": "id,name", "limit": 100, "access_token": token},
+                            timeout=20,
+                        ).json().get("data", [])
+                        hit_ps = next((x for x in ps_list if x.get("name") == staged_product_set["name"] and x.get("id")), None)
+                        if not hit_ps:
+                            raise
+                        created_product_set_id = str(hit_ps["id"])
+                        print(f"[RECONCILED] Found Product Set created before drop -> {created_product_set_id}")
+                    created_product_set_this_run = True
                 product_set_id = created_product_set_id
                 staged_product_set["created_id"] = created_product_set_id
                 inject_live_product_set_id(adset_payload, creative_payload, created_product_set_id, args.type)
                 api_execution["meta_product_set_id"] = created_product_set_id
                 api_execution["objects_created_on_meta"].append(f"ProductSet ({created_product_set_id})")
                 _sync_registry("PAUSED_PRODUCT_SET_CREATED")
-                print(f"[API] Created Product Set '{staged_product_set['name']}' -> {created_product_set_id}")
+                print(f"[API] Active Product Set '{staged_product_set['name']}' -> {created_product_set_id}")
 
             # Idempotency check: look for existing campaign with this run_id before creating (#New B)
             existing_camps = request_with_retry(
@@ -1567,23 +1610,35 @@ def main() -> None:
             if args.push_adset or args.push_full_paused:
                 if "<" in json.dumps(adset_payload.get("promoted_object", {})):
                     raise RuntimeError(f"Unresolved placeholder IDs in promoted_object: {adset_payload.get('promoted_object')}")
-                adset_req = {
-                    "name": adset_payload["name"],
-                    "campaign_id": meta_campaign_id,
-                    "daily_budget": str(adset_payload["daily_budget"]),
-                    "destination_type": adset_payload["destination_type"],
-                    "billing_event": adset_payload["billing_event"],
-                    "optimization_goal": adset_payload["optimization_goal"],
-                    "targeting": json.dumps(adset_payload["targeting"]),
-                    "status": "PAUSED",
-                    "access_token": token,
-                }
-                if "promoted_object" in adset_payload:
-                    adset_req["promoted_object"] = json.dumps(adset_payload["promoted_object"])
-                r_adset = request_with_retry("POST", f"{graph_base}/{ad_account_id}/adsets", data=adset_req, timeout=25).json()
-                if not r_adset.get("id"):
-                    raise RuntimeError(f"Meta AdSet creation failed: {r_adset}")
-                meta_adset_id = str(r_adset["id"])
+                # Idempotency check: reuse existing AdSet with same name under this Campaign (#20)
+                existing_adsets = request_with_retry(
+                    "GET",
+                    f"{graph_base}/{meta_campaign_id}/adsets",
+                    params={"fields": "id,name", "limit": 50, "access_token": token},
+                    timeout=20,
+                ).json().get("data", [])
+                reused_adset = next((a for a in existing_adsets if a.get("name") == adset_payload["name"] and a.get("id")), None)
+                if reused_adset:
+                    meta_adset_id = str(reused_adset["id"])
+                    print(f"[IDEMPOTENCY] Reusing existing AdSet '{adset_payload['name']}' -> {meta_adset_id}")
+                else:
+                    adset_req = {
+                        "name": adset_payload["name"],
+                        "campaign_id": meta_campaign_id,
+                        "daily_budget": str(adset_payload["daily_budget"]),
+                        "destination_type": adset_payload["destination_type"],
+                        "billing_event": adset_payload["billing_event"],
+                        "optimization_goal": adset_payload["optimization_goal"],
+                        "targeting": json.dumps(adset_payload["targeting"]),
+                        "status": "PAUSED",
+                        "access_token": token,
+                    }
+                    if "promoted_object" in adset_payload:
+                        adset_req["promoted_object"] = json.dumps(adset_payload["promoted_object"])
+                    r_adset = request_with_retry("POST", f"{graph_base}/{ad_account_id}/adsets", data=adset_req, timeout=25).json()
+                    if not r_adset.get("id"):
+                        raise RuntimeError(f"Meta AdSet creation failed: {r_adset}")
+                    meta_adset_id = str(r_adset["id"])
                 registry_status = "PAUSED_CAMPAIGN_AND_ADSET_CREATED"
                 api_execution["meta_adset_id"] = meta_adset_id
                 api_execution["objects_created_on_meta"].append("AdSet (PAUSED)")
@@ -1622,14 +1677,14 @@ def main() -> None:
                     print(f"[PREVIEW] Shareable Preview Link(s): {', '.join(preview_bundle['shareable_links'])}")
         except Exception as exc:
             error_note = str(exc)
-            if isinstance(exc, AmbiguousDeliveryError) and not created_campaign_this_run and not created_product_set_id:
+            if isinstance(exc, AmbiguousDeliveryError) and not created_campaign_this_run and not created_product_set_this_run:
                 _sync_registry("UNKNOWN_NEEDS_RECONCILIATION", error_note)
             else:
                 rb_status, orphans = rollback_created_meta_objects(
                     graph_base,
                     token,
                     campaign_id=(meta_campaign_id if created_campaign_this_run else ""),
-                    product_set_id=created_product_set_id,
+                    product_set_id=(created_product_set_id if created_product_set_this_run else ""),
                     no_rollback=args.no_rollback,
                 )
                 if orphans:

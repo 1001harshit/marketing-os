@@ -5,6 +5,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 from http_client import meta_graph_url, request_with_retry  # noqa: E402
+from meta_ads_campaign_builder import get_currency_offset  # noqa: E402
 
 ENV_PATH = ".env"
 
@@ -73,8 +74,13 @@ def main():
 
     for acc in r_ads.get("data", []):
         st = STATUS_MAP.get(acc.get("account_status"), str(acc.get("account_status")))
-        spent = int(acc.get("amount_spent", "0")) / 100.0
-        bal = int(acc.get("balance", "0")) / 100.0
+        acc_cur = str(acc.get("currency") or "").strip().upper()
+        try:
+            offset = float(get_currency_offset(acc_cur)) if acc_cur else 100.0
+        except ValueError:
+            offset = 100.0
+        spent = int(acc.get("amount_spent", "0")) / offset
+        bal = int(acc.get("balance", "0")) / offset
         fs = acc.get("funding_source_details") or {}
         pm_str = fs.get("display_string", "NONE (No Payment Method Set)")
         pixels = (acc.get("adspixels") or {}).get("data", [])

@@ -274,13 +274,14 @@ def reconcile_recent_facebook_post(
         if not msg or msg != want:
             continue
         created_raw = str(item.get("created_time") or "").strip()
-        if created_raw:
-            try:
-                dt_obj = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-                if abs(now_ts - dt_obj.timestamp()) > lookback_seconds:
-                    continue
-            except Exception:
-                pass
+        if not created_raw:
+            continue
+        try:
+            dt_obj = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if abs(now_ts - dt_obj.timestamp()) > lookback_seconds:
+            continue
         if item.get("id"):
             return f"FB:{item['id']}"
     return ""
@@ -360,10 +361,14 @@ def execute_publish_due_ig(
     assert_copy_compliant([caption], context=f"Due IG publish ({post_id})")
     expected_hash = post_payload_fingerprint(target)
     if not dry_run:
-        # Allow scheduled posts to execute after their scheduled wait while still verifying exact payload hash!
+        # Enforce hash + expiry (for scheduled posts, allow up to 60 min past scheduled_time; never leak expected_hash!)
         if not content_hash or content_hash.strip().lower() != expected_hash.lower():
             raise PermissionError(
-                f"Content hash mismatch for due IG post '{post_id}'. Pass --content-hash {expected_hash}."
+                f"Content hash mismatch for due IG post '{post_id}'. Supply the exact --content-hash from the staged preview."
+            )
+        if sched_ts and (now_ts - sched_ts) > 3600:
+            raise PermissionError(
+                f"Scheduled IG post '{post_id}' is more than 60 minutes past its scheduled time '{sched_raw}'. Re-stage or re-approve before publishing."
             )
 
     token = e.get("META_ACCESS_TOKEN", "")
@@ -514,7 +519,7 @@ def execute_publish_approved(
                 target["approval_status"] = "IG_QUEUED_FOR_SCHEDULED_TIME"
                 target["preview_notes"] = (
                     f"FB scheduled natively ({target.get('fb_post_id') or 'none'}); "
-                    f"IG held until {sched_raw}. Run --action publish-due-ig --post-id {post_id} --content-hash {expected_hash} at scheduled time."
+                    f"IG held until {sched_raw}. Run --action publish-due-ig --post-id {post_id} with the staged --content-hash at scheduled time."
                 )
                 write_queue(rows, queue_csv)
                 results.append("IG_QUEUED_FOR_SCHEDULED_TIME")

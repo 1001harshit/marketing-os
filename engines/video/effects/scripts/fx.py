@@ -17,15 +17,18 @@ WORKSPACE_ROOT = os.path.abspath(os.path.join(ROOT, '..', '..', '..'))
 
 
 def _load_brand_defaults():
-    b_name, b_handle = 'Your Brand', '@your_brand'
+    b_name, b_handle = '', ''
     tok_path = os.path.join(WORKSPACE_ROOT, 'brand', 'brand_tokens.json')
     if os.path.exists(tok_path):
         try:
             with open(tok_path, 'r', encoding='utf-8') as f:
                 tok = json.load(f) or {}
-            b_name = str(tok.get('brand_name') or b_name).strip() or b_name
-            raw_h = str(tok.get('instagram_handle') or b_handle).strip() or b_handle
-            b_handle = raw_h if raw_h.startswith('@') else f'@{raw_h}'
+            cand_name = str(tok.get('brand_name') or '').strip()
+            if cand_name and cand_name.lower() != 'your brand':
+                b_name = cand_name
+            raw_h = str(tok.get('instagram_handle') or '').strip()
+            if raw_h and raw_h.lower() not in ('@your_brand', 'your_brand'):
+                b_handle = raw_h if raw_h.startswith('@') else f'@{raw_h}'
         except Exception:
             pass
     return b_name, b_handle, b_handle.lstrip('@'), (b_name[:1] or 'B').upper()
@@ -2336,16 +2339,22 @@ def main():
     ap.add_argument('--still', help='comma-separated seconds: save PNG check frames instead of a video')
     ap.add_argument('--width', type=int, default=1080, help='short side of the output (1080 default, 2160 for 4K)')
     ap.add_argument('--ad-mode', action='store_true', help='Block simulated/fake-UI effects for paid ad packs (#17)')
+    ap.add_argument('--organic-only', action='store_true', help='Explicitly allow organic-only simulated UI effects even if plan marks ad_pack')
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
     if a.list:
         for i, (k, (_, d)) in enumerate(EFFECTS.items()): print(f'{i + 1:2d}. {k:15s} {d}')
         return
+    plan_is_ad_pack = False
     if a.plan:
         src, dst = a.args[0], a.args[1]
         with open(a.plan, 'r', encoding='utf-8') as _pf:
-            plan = json.load(_pf)
-        plan = plan.get('effects', plan) if isinstance(plan, dict) else plan
+            raw_plan = json.load(_pf)
+        if isinstance(raw_plan, dict):
+            plan_is_ad_pack = bool(raw_plan.get('paid_ad') or raw_plan.get('ad_pack'))
+            plan = raw_plan.get('effects', raw_plan)
+        else:
+            plan = raw_plan
     else:
         name, src, dst = a.args[0], a.args[1], a.args[2]
         d = {'fx': name, 'start': a.start or 0.0, 'end': a.end if a.end is not None else 1e9}
@@ -2359,7 +2368,7 @@ def main():
         d['fx'] = ALIASES.get(d['fx'].lower().lstrip('/'), d['fx'].lower().lstrip('/'))
         if d['fx'] in LOOK_NAMES: d['fx'], look = LOOK_NAMES[d['fx']]; d.setdefault('look', look)
         if d['fx'] not in EFFECTS: sys.exit(f"Unknown effect '{d['fx']}'. Run --list to see all {len(EFFECTS)}.")
-    if a.ad_mode:
+    if (a.ad_mode or plan_is_ad_pack) and not a.organic_only:
         validate_plan_for_ad_mode(plan)
     fr, fps, dur, sw, sh = probe(src)
     for d in plan: d['end'] = min(float(d['end']), dur)

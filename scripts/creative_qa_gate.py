@@ -70,7 +70,7 @@ def run_deterministic_qa(
             else:
                 warnings.append(msg)
 
-    # 4. Rendered image dimensions (hard Pass A failure if wrong size)
+    # 4. Rendered image dimensions (hard Pass A failure) + Advisory Contrast & Safe-Zone Checks (WARNINGS ONLY, #28)
     for img_p in image_paths:
         p = Path(img_p) if Path(img_p).is_absolute() else ROOT / img_p
         if not p.exists():
@@ -82,6 +82,28 @@ def run_deterministic_qa(
                     f"WRONG_IMAGE_SIZE: '{img_p}' is {im.size[0]}x{im.size[1]} "
                     f"(must be one of {sorted(VALID_DIMENSIONS)} — e.g. 1080x1350, 1080x1080, 1080x1920, or 1200x628)."
                 )
+            # Advisory luminance contrast spread check (warning only — never hard-blocks creative exploration)
+            gray = im.convert("L").resize((96, 96))
+            vals = list(gray.get_flattened_data()) if hasattr(gray, "get_flattened_data") else list(gray.getdata())
+            if vals:
+                lo, hi = min(vals), max(vals)
+                if (hi - lo) < 55:
+                    warnings.append(
+                        f"CONTRAST_WARNING: '{img_p}' has low dynamic luminance range ({hi - lo}/255); "
+                        "check mobile headline legibility."
+                    )
+            # Advisory 9:16 Reels UI safe-zone check (top 185px & bottom 390px covered by IG Reels chrome)
+            if im.size == (1080, 1920):
+                g_full = im.convert("L")
+                top_band = g_full.crop((0, 0, 1080, 185)).resize((48, 12))
+                bot_band = g_full.crop((0, 1530, 1080, 1920)).resize((48, 24))
+                for lbl, band in (("top 185px", top_band), ("bottom 390px", bot_band)):
+                    bvals = list(band.get_flattened_data()) if hasattr(band, "get_flattened_data") else list(band.getdata())
+                    if bvals and (max(bvals) - min(bvals)) > 175:
+                        warnings.append(
+                            f"SAFE_ZONE_WARNING: '{img_p}' has high-contrast detail in the 9:16 Reels UI-covered {lbl} zone; "
+                            "verify no essential headline or CTA sits under Instagram UI."
+                        )
 
     # 5. Audio license check
     if audio_track:

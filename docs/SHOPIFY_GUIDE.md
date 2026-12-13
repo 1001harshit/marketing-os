@@ -25,7 +25,7 @@ flowchart LR
     end
     subgraph WA_CRM_Layer["3. WhatsApp + CRM Attribution"]
         V1["WhatsApp [Ref: WA-C1] Chat Orders"]
-        V2["Local user_id x SHA-256(phone) x Ad_ID -> Meta CAPI"]
+        V2["Optional: Configure Meta Conversions API (CAPI) separately in Shopify/Meta Events Manager"]
     end
     Meta_Layer -->|"Website Clicks (?utm_content={{ad.id}})"| Shopify_Layer
     Meta_Layer -->|"WhatsApp Clicks ([Ref: WA-C1])"| WA_CRM_Layer
@@ -59,7 +59,7 @@ Whenever website clicks (`LPV`) fail to convert into orders, run `--action audit
 | **Catalog & Pricing Hygiene** | • Live active vs. draft/archived products<br>• Exact `price` vs. `compare_at_price` bugs<br>• Duplicate standalone size-variant listings<br>• Missing images & out-of-stock tracked variants<br>• 1-command sync to `brand/products.json` & `brand/whatsapp_repurchase_rules.json` | • Print-ready `.cdr` / high-res packaging source files *(managed in local `brand/assets/packaging_hd/` or read-only Drive)* |
 | **Storefront Conversion Funnel** | • **ShopifyQL Funnel (30d / 90d / 365d):** `Sessions → Added to Cart → Reached Checkout → Completed Checkout`<br>• **Top Landing Pages** by sessions & conversion rate<br>• **Traffic Sources** (`Social`, `Direct`, `Search`)<br>• **Top-Selling Products** by units sold & net revenue | • **In-page scroll depth heatmaps, rage clicks, or session recordings** *(via Microsoft Clarity snippet in `layout/theme.liquid`)*<br>• **Pre-click ad metrics** (Impressions, Reach, Frequency, CPM, Placement spend) *(tracked via `scripts/meta_analytics.py`)* |
 | **Order & Checkout Drop-Offs** | • **Cart-Value Drop-Off Comparison (`--action compare-dropoff --threshold 50`):** Checkout abandonment % below vs. above any cart threshold<br>• **Payment Mix:** Paid vs. Pending/COD vs. Cancelled<br>• **Shipping Fee Incidence:** How many orders/checkouts had non-zero shipping fees | • **Pre-cart bounce reasons** *(diagnosed via landing-page clarity + Clarity heatmaps)* |
-| **Ad Attribution & Buyer Mapping** | • **Non-PII URL Attribution on Orders:** Counts of orders carrying `utm_content={{ad.id}}`, `fbclid`, and `utm_source` in `landing_site` | • **Individual Customer PII in Chat/Reports:** Blocked by studio privacy rule<br>• **Offline / WhatsApp Chat Orders:** Tracked via embedded `[Ref: WA-C1]` chat codes + hashed CAPI reconciliation |
+| **Ad Attribution & Buyer Mapping** | • **Non-PII URL Attribution on Orders:** Counts of orders carrying `utm_content={{ad.id}}`, `fbclid`, and `utm_source` in `landing_site` | • **Individual Customer PII in Chat/Reports:** Blocked by studio privacy rule<br>• **Offline / WhatsApp Chat Orders & Server-Side CAPI:** Tracked via embedded `[Ref: WA-C1]` chat codes; server-side CAPI is configured separately in Shopify/Meta Events Manager |
 
 ---
 

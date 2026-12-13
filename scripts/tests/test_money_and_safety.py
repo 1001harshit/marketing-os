@@ -56,23 +56,29 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
         self.assertEqual(whatsapp_repurchase.normalize_phone("+44 7700 900123", default_cc=""), "447700900123")
         self.assertEqual(whatsapp_repurchase.normalize_phone("9000012345", default_cc="91"), "919000012345")
 
-    # --- #2 Chat-Native Approval (Single Item, Content Hash, 30-min Expiry) + HQ 127.0.0.1 ---
+    # --- #2 Chat-Native Approval (Single Item, Content Hash NEVER leaked, Mandatory TTL) + HQ Cookie/Loopback ---
     def test_02_chat_approval_hash_expiry_and_single_item(self) -> None:
         h = human_gate.compute_content_hash({"id": "WA-1", "text": "Hello"})
         now_iso = datetime.now(timezone.utc).isoformat()
         # Rejects multi-item comma list
         with self.assertRaises(human_gate.HumanApprovalRequiredError):
-            human_gate.require_single_item_approval("WA-1,WA-2", "Send", expected_hash=h, provided_hash=h)
-        # Rejects wrong hash
+            human_gate.require_single_item_approval("WA-1,WA-2", "Send", expected_hash=h, provided_hash=h, approved_at=now_iso)
+        # Rejects wrong hash AND NEVER leaks expected hash in error message (#1)
+        with self.assertRaises(human_gate.HumanApprovalRequiredError) as ctx_h:
+            human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash="000000000000", approved_at=now_iso)
+        self.assertNotIn(h, str(ctx_h.exception))
+        # Rejects blank timestamp (#3)
         with self.assertRaises(human_gate.HumanApprovalRequiredError):
-            human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash="000000000000")
-        # Rejects expired approval (>30 min)
+            human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash=h)
+        # Rejects expired approval (>20 min)
         old_ts = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
         with self.assertRaises(human_gate.HumanApprovalRequiredError):
-            human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash=h, staged_or_approved_at=old_ts)
+            human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash=h, approved_at=old_ts)
         # Passes when single item + matching hash + fresh timestamp
-        prov = human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash=h, staged_or_approved_at=now_iso)
-        self.assertTrue(prov.startswith("CHAT_HASH_VERIFIED:") or prov.endswith("_VERIFIED"))
+        prov = human_gate.require_single_item_approval("WA-1", "Send", expected_hash=h, provided_hash=h, approved_at=now_iso)
+        self.assertTrue(prov == "CHAT_HASH_VERIFIED" or prov.endswith("_VERIFIED"))
+        # Non-loopback HQ URL rejected (#4)
+        self.assertFalse(human_gate.verify_via_live_hq("WA-1", hq_url="http://evil.example.test:8765"))
 
     def test_02b_hq_server_csrf_and_no_pin_ref_comma_split(self) -> None:
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hq_server.HQHandler)
@@ -91,6 +97,18 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(urllib.request.Request(f"{base}/api/feedback", data=body, headers={"Content-Type": "application/json"}, method="POST"), timeout=3)
             self.assertEqual(ctx.exception.code, 403)
+            # CSRF without HttpOnly session cookie -> 403 (#4)
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/feedback",
+                        data=body,
+                        headers={"Content-Type": "application/json", "X-HQ-CSRF": hq_server.BOOT_CSRF_TOKEN},
+                        method="POST",
+                    ),
+                    timeout=3,
+                )
+            self.assertEqual(ctx2.exception.code, 403)
 
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_q = Path(tmp) / "feedback_queue.jsonl"
@@ -99,7 +117,11 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                     req_ok = urllib.request.Request(
                         f"{base}/api/feedback",
                         data=body,
-                        headers={"Content-Type": "application/json", "X-HQ-CSRF": hq_server.BOOT_CSRF_TOKEN},
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-HQ-CSRF": hq_server.BOOT_CSRF_TOKEN,
+                            "Cookie": f"hq_session={hq_server.BOOT_SESSION_COOKIE}",
+                        },
                         method="POST",
                     )
                     with urllib.request.urlopen(req_ok, timeout=3) as resp:
@@ -122,8 +144,8 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 json.dumps({
                     "defaults": {"country_code": "91", "repurchase_days": 30, "window_days": 15, "enabled": True},
                     "rules": {
-                        "serum-a": {"enabled": True, "product_name": "Botanical Serum", "product_url": "https://shop.realstore.co/products/serum-a", "offer_hook": "Time to restock your daily serum."},
-                        "wash-b": {"enabled": True, "product_name": "Gentle Wash", "product_url": "https://shop.realstore.co/products/wash-b", "offer_hook": "Time to restock your cleanser."},
+                        "serum-a": {"enabled": True, "product_name": "Botanical Serum", "product_url": "https://shop.shop.example.test/products/serum-a", "offer_hook": "Time to restock your daily serum."},
+                        "wash-b": {"enabled": True, "product_name": "Gentle Wash", "product_url": "https://shop.shop.example.test/products/wash-b", "offer_hook": "Time to restock your cleanser."},
                     },
                 }),
                 encoding="utf-8",
@@ -353,7 +375,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                         "name": "CatAd",
                         "format": "CATALOG",
                         "product_set_id": "PSET_99",
-                        "object_story_spec": {"page_id": "PG1", "template_data": {"link": "https://shop.realstore.co"}},
+                        "object_story_spec": {"page_id": "PG1", "template_data": {"link": "https://shop.shop.example.test"}},
                     },
                     "tok", "https://graph.facebook.com/v22.0",
                 )
@@ -387,7 +409,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 "platforms": "IG+FB",
                 "media_type": "IMAGE",
                 "local_media_path": "a.png",
-                "public_media_url": "https://shop.realstore.co/a.png",
+                "public_media_url": "https://shop.shop.example.test/a.png",
                 "caption": "Gentle daily botanical care routine.",
                 "approval_status": "PENDING_APPROVAL",
                 "fb_review_mode": "LOCAL_ONLY",
@@ -580,12 +602,16 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
         self.assertFalse(qa["pass_a_ok"])
         self.assertGreaterEqual(len(qa["failures"]), 3)
 
-    # --- Onboarding refuses blank country / calling code / timezone / currency / compliance category ---
+    # --- Onboarding refuses placeholders & missing fields, while supporting social/WhatsApp-only brands (no website) ---
     def test_20_onboarding_refuses_missing_country_currency_timezone_or_category(self) -> None:
         import argparse
 
         def _mk_args(**overrides):
             base = dict(
+                brand_name="Kora Botanicals",
+                website="",
+                instagram="@kora_botanicals",
+                phone="",
                 country_iso2="IN",
                 calling_code="91",
                 timezone="Asia/Kolkata",
@@ -596,11 +622,15 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             base.update(overrides)
             return argparse.Namespace(**base)
 
-        # Complete explicit inputs pass
+        # Social/Instagram-only brand (no website, no phone) passes cleanly!
         onboard_brand.validate_required_onboarding_fields(_mk_args())
 
-        # Any missing or invalid required field raises ValueError (zero silent defaults)
+        # Any missing, invalid, or placeholder field raises ValueError (zero silent defaults)
         for bad in (
+            {"brand_name": "Your Brand"},
+            {"website": "https://example-brand.com"},
+            {"phone": "+1 555-010-0000"},
+            {"website": "", "instagram": "", "phone": ""},
             {"country_iso2": ""},
             {"calling_code": ""},
             {"timezone": ""},
@@ -792,8 +822,8 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 json.dumps({
                     "defaults": {"country_code": "91", "repurchase_days": 30, "window_days": 14, "min_days_between_reminders": 14, "enabled": True},
                     "rules": {
-                        "serum-a": {"enabled": True, "product_name": "Serum A", "product_url": "https://shop.realstore.co/p/a", "offer_hook": "Restock A."},
-                        "wash-b": {"enabled": True, "product_name": "Wash B", "product_url": "https://shop.realstore.co/p/b", "offer_hook": "Restock B."},
+                        "serum-a": {"enabled": True, "product_name": "Serum A", "product_url": "https://shop.shop.example.test/p/a", "offer_hook": "Restock A."},
+                        "wash-b": {"enabled": True, "product_name": "Wash B", "product_url": "https://shop.shop.example.test/p/b", "offer_hook": "Restock B."},
                     },
                 }),
                 encoding="utf-8",
@@ -832,7 +862,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 "platforms": "FB",
                 "media_type": "IMAGE",
                 "local_media_path": "outputs/demo.png",
-                "public_media_url": "https://cdn.realstore.co/demo.png",
+                "public_media_url": "https://cdn.shop.example.test/demo.png",
                 "caption": "Fresh clean care for everyday glow.",
                 "approval_status": "PENDING_APPROVAL",
                 "fb_review_mode": "LOCAL_ONLY",
@@ -899,10 +929,11 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
         self.assertEqual(st_rb, "FAILED_ROLLED_BACK")
         self.assertEqual(del_calls, ["https://graph.facebook.com/v22.0/PSET_NEW_1"])
 
-        # #5: Meta currency minor-unit offsets (0-dec, 2-dec, 3-dec) + negative unit margin check
+        # #5 & #20: Meta exact currency minor-unit offsets (IDR/COP/CRC=1, TWD=100, KWD/BHD=1000) + negative margin
         self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(500, "INR"), (50000, 100))
         self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(12.50, "USD"), (1250, 100))
-        for zero_cur in ("JPY", "HUF", "TWD", "ISK", "KRW", "VND", "CLP"):
+        self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(1000, "TWD"), (100000, 100))
+        for zero_cur in ("JPY", "HUF", "IDR", "COP", "CRC", "ISK", "KRW", "VND", "CLP"):
             self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(5000, zero_cur), (5000, 1))
         for three_cur in ("KWD", "BHD", "OMR", "JOD", "TND"):
             self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(10.500, three_cur), (10500, 1000))
@@ -920,6 +951,96 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
 
         # #8a: Zero UTF-8 BOM in scripts/whatsapp_repurchase.py
         self.assertFalse((ROOT / "scripts" / "whatsapp_repurchase.py").read_bytes().startswith(b"\xef\xbb\xbf"))
+
+    # --- Round-3 Verification: Phone Formats, Real Analytics->Red-Flag Spike E2E, No Fake 4.8★, QA Warnings, Strict FB Reconcile ---
+    def test_24_round3_phone_formats_real_analytics_spike_e2e_and_qa_warnings(self) -> None:
+        # #25: Phone normalization edge cases (09..., +91..., short invalid 12345)
+        self.assertEqual(whatsapp_repurchase.normalize_phone("09876543210", default_cc="91"), "919876543210")
+        self.assertEqual(whatsapp_repurchase.normalize_phone("+91 98765-43210", default_cc="91"), "919876543210")
+        with self.assertRaises(ValueError):
+            whatsapp_repurchase.normalize_phone("12345", default_cc="91")
+
+        # #22: goals.md parser does NOT skip real cap line containing 'e.g.'
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            gpath = tp / "goals.md"
+            gpath.write_text("- **Daily Budget Cap:** 500 INR (e.g. launch phase)\n", encoding="utf-8")
+            self.assertEqual(meta_ads_campaign_builder.parse_goals_daily_budget_cap(gpath), (500.0, "INR"))
+
+            # #15, #16, #17: Real meta_analytics -> ads_health_history -> latest_ads_health.json -> red_flag_watch E2E!
+            hist_p = str(tp / "ads_health_history.jsonl")
+            meta_analytics.append_health_history({"estimated_daily_spend": 100.0, "cac_cpa": 20.0}, history_path=hist_p)
+            with mock.patch.object(meta_analytics, "HEALTH_HISTORY_JSONL", hist_p):
+                real_data = {
+                    "ad_account_id": "act_55",
+                    "account_currency": "INR",
+                    "campaign_metadata": {"CAMP_ACT_1": {"effective_status": "ACTIVE", "created_time": "2026-06-01"}},
+                    "adset_metadata": {},
+                    "account_summary": [{"date_start": "2026-06-01", "date_stop": "2026-06-07", "spend": "2800", "impressions": "10000", "reach": "8000", "actions": [{"action_type": "purchase", "value": "70"}], "action_values": [{"action_type": "purchase", "value": "5600"}]}],
+                    "campaign_insights": [{"campaign_id": "CAMP_ACT_1", "campaign_name": "Launch", "date_start": "2026-06-01", "date_stop": "2026-06-07", "spend": "2800", "impressions": "10000", "reach": "8000", "actions": [{"action_type": "purchase", "value": "70"}], "action_values": [{"action_type": "purchase", "value": "5600"}]}],
+                    "ad_insights": [],
+                }
+                _, snap = meta_analytics.build_ads_markdown(real_data, "account", "", "last_7d", "quick", "all", "", "")
+            self.assertEqual(snap["trailing_7d_avg_daily_spend"], 100.0)
+            self.assertEqual(snap["trailing_cpa"], 20.0)
+            self.assertEqual(snap["estimated_daily_spend"], 400.0)
+            self.assertEqual(snap["cac_cpa"], 40.0)
+
+            (tp / "outputs" / "analytics").mkdir(parents=True)
+            (tp / "ops").mkdir(parents=True)
+            (tp / "ops" / "approvals.csv").write_text("id,work_item,status\nAPR-1,CAMP_ACT_1,Pending\n", encoding="utf-8")
+            (tp / "outputs" / "analytics" / "latest_ads_health.json").write_text(json.dumps(snap), encoding="utf-8")
+            flags = red_flag_watch.collect_flags({"thresholds": {"paid_media": {"spend_spike_multiplier": 3.0, "cpa_spike_multiplier": 1.5}}}, root=tp)
+            titles = " | ".join(f["title"] for f in flags)
+            self.assertIn("Spend spike alert", titles)
+            self.assertIn("Cost per purchase spike", titles)
+            self.assertIn("Unapproved ACTIVE Meta campaign", titles)  # Pending row is NOT Approve!
+            self.assertIn("daily spend cap is not configured", titles.lower())
+
+            # #17: Actual days span handles 180-day maximum window (not hardcoded 30d)
+            self.assertEqual(
+                meta_analytics.compute_actual_days_span([{"date_start": "2026-01-01", "date_stop": "2026-06-29"}], "maximum"),
+                180,
+            )
+
+            # #25: Real campaign registry CSV persistence + rollback status update
+            reg_csv = str(tp / "meta_campaigns_registry.csv")
+            meta_ads_campaign_builder.upsert_campaign_registry_row(
+                {"run_id": "R99", "campaign_name": "Camp99", "status": "PAUSED_CAMPAIGN_CREATED", "meta_campaign_id": "CAMP_999"},
+                csv_path=reg_csv,
+            )
+            meta_ads_campaign_builder.upsert_campaign_registry_row(
+                {"run_id": "R99", "campaign_name": "Camp99", "status": "FAILED_ROLLED_BACK", "meta_campaign_id": "CAMP_999", "error": "adset failed"},
+                csv_path=reg_csv,
+            )
+            reg_txt = Path(reg_csv).read_text(encoding="utf-8")
+            self.assertIn("CAMP_999", reg_txt)
+            self.assertIn("FAILED_ROLLED_BACK", reg_txt)
+
+            # #28: creative_qa_gate emits contrast & safe-zone as WARNINGS ONLY (pass_a_ok stays True!)
+            reel_img = tp / "low_contrast_reel.png"
+            im_r = Image.new("RGB", (1080, 1920), (120, 120, 120))
+            im_r.save(reel_img)
+            with mock.patch.object(creative_qa_gate.studio_paths, "BRAND_TOKENS_JSON", tp / "missing_tokens.json"):
+                qa_w = creative_qa_gate.run_deterministic_qa(
+                    copy_texts=["Everyday gentle care"],
+                    urls=["https://shop.example.test/p/a"],
+                    image_paths=[str(reel_img)],
+                )
+            self.assertTrue(qa_w["pass_a_ok"])
+            self.assertTrue(any("CONTRAST_WARNING" in w for w in qa_w["warnings"]))
+
+        # #7: stat_callout refuses to fabricate fake '4.8 ★ Verified Customer Rating'
+        pal = {k: (20, 20, 20, 255) for k in ("bg", "card", "seal_bg", "accent", "accent_light", "text", "text_muted", "danger", "danger_card")}
+        dummy_im = Image.new("RGBA", (120, 120), (20, 20, 20, 255))
+        with self.assertRaises(ValueError):
+            render_designs.render_stat_callout(540, 675, pal, {"brand_name": "Demo", "domain": ""}, {"headline": "Hi"}, dummy_im, dummy_im, dummy_im, [dummy_im])
+
+        # #24: Facebook reconcile ignores posts whose created_time is missing/unparseable
+        r_bad_time = mock.MagicMock(status_code=200)
+        r_bad_time.json.return_value = {"data": [{"id": "OLD_POST_1", "message": "Exact caption", "created_time": "not-a-timestamp"}]}
+        with mock.patch.object(meta_organic_scheduler, "request_with_retry", return_value=r_bad_time):
+            self.assertEqual(meta_organic_scheduler.reconcile_recent_facebook_post("PG1", "TOK", "Exact caption"), "")
 
 
 if __name__ == "__main__":

@@ -66,12 +66,19 @@ def is_remote_mutation_blocked(mcp_method: str, mcp_params: Dict[str, Any], env:
     # Non-read-only tool: require explicit per-call human approval (never an .env bypass switch)
     approval_hash = str(args.get("_human_approval_hash") or "").strip()
     item_id = str(args.get("_human_item_id") or "").strip()
+    approved_at = str(args.get("_human_approved_at") or "").strip()
     if approval_hash and item_id:
         from human_gate import compute_content_hash, require_single_item_approval
         clean_args = {k: v for k, v in args.items() if not k.startswith("_human_")}
         exp_hash = compute_content_hash({"tool": tool_name, "arguments": clean_args})
         try:
-            require_single_item_approval(item_id, f"Remote Meta MCP write ({tool_name})", expected_hash=exp_hash, provided_hash=approval_hash)
+            require_single_item_approval(
+                item_id,
+                f"Remote Meta MCP write ({tool_name})",
+                expected_hash=exp_hash,
+                provided_hash=approval_hash,
+                approved_at=approved_at,
+            )
             return None
         except Exception as exc:
             return f"BLOCKED: {exc}"
@@ -237,9 +244,12 @@ def handle_call_tool(params: Dict[str, Any]) -> Dict[str, Any]:
         return {"content": [{"type": "text", "text": run_script(["scripts/meta_verify_and_discover.py"])}]}
 
     if name == "meta_create_campaign":
+        ctype = str(args.get("campaign_type") or "").strip().upper()
+        if ctype not in {"CTWA", "RC", "VC", "LC", "PC"}:
+            return {"content": [{"type": "text", "text": "ERROR: campaign_type is required (CTWA, RC, VC, LC, or PC — no silent default)."}]}
         cmd = [
             "scripts/meta_ads_campaign_builder.py",
-            "--type", args.get("campaign_type", "VC"),
+            "--type", ctype,
             "--format", args.get("ad_format", "static"),
         ]
         for k, flag in [

@@ -27,10 +27,11 @@ from http_client import meta_graph_url, meta_paginate, request_with_retry  # noq
 import paths as studio_paths  # noqa: E402
 
 DEFAULT_AD_ACCOUNT = "act_XXXXXXXXXXXX"
-DEFAULT_CUTOFF_DATE = os.getenv("ANALYTICS_CUTOFF_DATE", "2026-01-01")
+DEFAULT_CUTOFF_DATE = os.getenv("ANALYTICS_CUTOFF_DATE", "")
 CURRENCY = ""  # Zero silent '$' default — resolved from brand_tokens.json, .env, or live Meta Ad Account currency
 CAMPAIGNS_CSV = str(studio_paths.META_CAMPAIGNS_CSV)
 LATEST_HEALTH_JSON = str(studio_paths.ADS_HEALTH_JSON)
+HEALTH_HISTORY_JSONL = str(studio_paths.ADS_HISTORY_JSONL)
 
 ACTION_KEYS = {
     "lpv": ["landing_page_view", "omni_landing_page_view"],
@@ -110,13 +111,18 @@ def compute_unit_economics_thresholds(
     margin_samples: List[float] = []
     price_samples: List[float] = []
     rto_samples: List[float] = []
-    default_ship = float(store_ue.get("default_shipping_cost") or 0.0)
+    raw_default_ship = store_ue.get("default_shipping_cost")
+    shipping_configured = raw_default_ship is not None
+    default_ship = float(raw_default_ship) if raw_default_ship is not None else 0.0
 
     for p in pdata.get("products", []):
         if p.get("is_duplicate_listing"):
             continue
         p_ue = p.get("unit_economics") or {}
-        ship = float(p_ue.get("shipping_cost", default_ship) or 0.0)
+        p_ship_raw = p_ue.get("shipping_cost")
+        if p_ship_raw is not None:
+            shipping_configured = True
+        ship = float(p_ship_raw) if p_ship_raw is not None else default_ship
         if p_ue.get("rto_pct") is not None:
             rto_samples.append(float(p_ue["rto_pct"]))
         for v in p.get("variants", []):
@@ -143,14 +149,23 @@ def compute_unit_economics_thresholds(
     min_chats = int(store_ue.get("min_chats_for_win") or 10)
     min_clicks = int(store_ue.get("min_clicks_for_leak") or 30)
 
-    # Zero made-up profitability fallbacks (#9): if neither COGS nor gross_margin_pct is provided, report unconfigured!
+    rto_from_store = store_ue.get("target_rto_pct")
+    raw_rto: Optional[float] = (
+        float(rto_pct_override)
+        if rto_pct_override is not None
+        else ((sum(rto_samples) / len(rto_samples)) if rto_samples else (float(rto_from_store) if rto_from_store is not None else None))
+    )
+
+    # Zero made-up profitability fallbacks (#9): analytics still reports ALL spend/CTR/CPC/ROAS/funnel/fatigue metrics!
     if gross_margin_pct_override is None and not margin_samples and explicit_margin is None:
         return {
             "configured": False,
-            "note": "Cannot judge profitability — unit economics (COGS / gross_margin_pct) are not configured in brand/products.json.",
-            "avg_catalog_price": round(sum(price_samples) / len(price_samples), 2) if price_samples else None,
+            "note": "Cannot judge profitability — unit economics (COGS / gross_margin_pct) are not configured in brand/products.json (all spend, funnel, CTR, Gross ROAS & fatigue metrics still shown).",
+            "shipping_configured": shipping_configured,
+            "rto_configured": raw_rto is not None,
+            "avg_catalog_price": round(sum(price_samples) / len(price_samples), 2) if price_samples else (float(store_ue["avg_price"]) if store_ue.get("avg_price") else None),
             "gross_margin_pct": None,
-            "rto_pct": float(rto_pct_override) if rto_pct_override is not None else (float(store_ue["target_rto_pct"]) if store_ue.get("target_rto_pct") is not None else 0.0),
+            "rto_pct": round(min(max(raw_rto, 0.0), 80.0), 2) if raw_rto is not None else None,
             "break_even_roas": None,
             "rto_adjusted_break_even_roas": None,
             "win_roas_threshold": None,
@@ -172,9 +187,11 @@ def compute_unit_economics_thresholds(
         return {
             "configured": True,
             "note": f"WARNING: Non-positive unit margin ({gross_margin_pct:.2f}% — COGS + shipping >= selling price). Unprofitable at any ROAS!",
+            "shipping_configured": shipping_configured,
+            "rto_configured": raw_rto is not None,
             "avg_catalog_price": round(avg_price, 2) if avg_price else None,
             "gross_margin_pct": round(gross_margin_pct, 2),
-            "rto_pct": float(rto_pct_override) if rto_pct_override is not None else float(store_ue.get("target_rto_pct") or 0.0),
+            "rto_pct": round(min(max(raw_rto, 0.0), 80.0), 2) if raw_rto is not None else None,
             "break_even_roas": None,
             "rto_adjusted_break_even_roas": None,
             "win_roas_threshold": None,
@@ -190,14 +207,12 @@ def compute_unit_economics_thresholds(
     gross_margin_pct = min(gross_margin_pct, 99.0)
     margin_ratio = gross_margin_pct / 100.0
 
-    default_rto = (sum(rto_samples) / len(rto_samples)) if rto_samples else float(store_ue.get("target_rto_pct") or 0.0)
-    rto_pct = float(rto_pct_override) if rto_pct_override is not None else default_rto
-    rto_pct = min(max(rto_pct, 0.0), 80.0)
-    delivery_keep_ratio = max(0.10, 1.0 - (rto_pct / 100.0))
+    rto_pct: Optional[float] = round(min(max(raw_rto, 0.0), 80.0), 2) if raw_rto is not None else None
+    delivery_keep_ratio = max(0.10, 1.0 - (rto_pct / 100.0)) if rto_pct is not None else 1.0
 
     break_even_roas = round(1.0 / margin_ratio, 2)
-    rto_adjusted_break_even_roas = round(1.0 / (margin_ratio * delivery_keep_ratio), 2)
-    win_roas_threshold = round(rto_adjusted_break_even_roas * 1.25, 2)
+    rto_adjusted_break_even_roas = round(1.0 / (margin_ratio * delivery_keep_ratio), 2) if rto_pct is not None else None
+    win_roas_threshold = round((rto_adjusted_break_even_roas or break_even_roas) * 1.25, 2)
 
     default_cpa = float(store_ue["target_cpa"]) if store_ue.get("target_cpa") is not None else (
         round(avg_price * margin_ratio * delivery_keep_ratio * 0.8, 2) if avg_price else None
@@ -219,11 +234,20 @@ def compute_unit_economics_thresholds(
         )
     )
 
+    notes_parts = []
+    if not shipping_configured:
+        notes_parts.append("shipping not configured (margin excludes shipping)")
+    if rto_pct is None:
+        notes_parts.append("RTO % not configured (set target_rto_pct or 0 for prepaid-only)")
+
     return {
         "configured": True,
+        "note": "; ".join(notes_parts) if notes_parts else "",
+        "shipping_configured": shipping_configured,
+        "rto_configured": rto_pct is not None,
         "avg_catalog_price": round(avg_price, 2) if avg_price else None,
         "gross_margin_pct": round(gross_margin_pct, 2),
-        "rto_pct": round(rto_pct, 2),
+        "rto_pct": rto_pct,
         "break_even_roas": break_even_roas,
         "rto_adjusted_break_even_roas": rto_adjusted_break_even_roas,
         "win_roas_threshold": win_roas_threshold,
@@ -292,17 +316,20 @@ def is_current_campaign(
     reg_ids: Set[str],
     reg_names: Set[str],
     cutoff_date: str = DEFAULT_CUTOFF_DATE,
-    campaign_prefix: str = "BMS",
+    campaign_prefix: str = "",
 ) -> bool:
-    """True if campaign was created on/after cutoff_date, matches CAMPAIGN_PREFIX, or is in meta_campaigns_registry.csv."""
+    """True if campaign was created on/after cutoff_date (if set), matches campaign_prefix (if set), or is in registry."""
+    if not cutoff_date and not campaign_prefix:
+        return True
     if campaign_id in reg_ids or campaign_name in reg_names:
         return True
-    pfx = f"{campaign_prefix.rstrip('_')}_"
-    if (campaign_name or "").startswith(pfx):
-        return True
+    if campaign_prefix:
+        pfx = f"{campaign_prefix.rstrip('_')}_"
+        if (campaign_name or "").startswith(pfx):
+            return True
     cm = camp_meta.get(campaign_id, {})
     created = (cm.get("created_time") or cm.get("start_time") or "")[:10]
-    if created and created >= cutoff_date:
+    if cutoff_date and created and created >= cutoff_date:
         return True
     return False
 
@@ -319,8 +346,9 @@ def fetch_insights(
     params: Dict[str, Any] = {
         "level": level,
         "date_preset": date_preset,
+        "action_attribution_windows": json.dumps(["7d_click", "1d_view"]),
         "fields": (
-            "campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,objective,"
+            "date_start,date_stop,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,objective,"
             "spend,impressions,reach,frequency,clicks,ctr,cpc,cpm,"
             "inline_link_clicks,inline_link_click_ctr,cost_per_inline_link_click,"
             "actions,action_values,purchase_roas,website_purchase_roas"
@@ -331,6 +359,63 @@ def fetch_insights(
     if breakdowns:
         params["breakdowns"] = breakdowns
     return meta_paginate(f"{graph_base}/{target_id}/insights", params=params)
+
+
+def compute_actual_days_span(rows: List[Dict[str, Any]], date_preset: str) -> int:
+    """Compute true day count from Meta `date_start`/`date_stop` (so `maximum` is never hardcoded to 30d)."""
+    starts: List[datetime] = []
+    stops: List[datetime] = []
+    for r in rows or []:
+        ds = str(r.get("date_start") or "")[:10]
+        de = str(r.get("date_stop") or "")[:10]
+        try:
+            if ds:
+                starts.append(datetime.strptime(ds, "%Y-%m-%d"))
+            if de:
+                stops.append(datetime.strptime(de, "%Y-%m-%d"))
+        except ValueError:
+            pass
+    if starts and stops:
+        return max(1, (max(stops) - min(starts)).days + 1)
+    return DATE_PRESET_DAYS.get(date_preset, 7)
+
+
+def compute_trailing_baselines(history_path: Optional[str] = None) -> Tuple[Optional[float], Optional[float]]:
+    """Read prior snapshots from ads_health_history.jsonl to compute real trailing_7d_avg_daily_spend & trailing_cpa (#15)."""
+    hp = history_path or HEALTH_HISTORY_JSONL
+    if not hp or not os.path.exists(hp):
+        return None, None
+    daily_spends: List[float] = []
+    cpas: List[float] = []
+    try:
+        with open(hp, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                ds = rec.get("estimated_daily_spend")
+                if ds is not None and float(ds) > 0:
+                    daily_spends.append(float(ds))
+                cpa = rec.get("cac_cpa")
+                if cpa is not None and float(cpa) > 0:
+                    cpas.append(float(cpa))
+    except Exception:
+        return None, None
+    recent_spends = daily_spends[-7:]
+    recent_cpas = cpas[-7:]
+    avg_spend = round(sum(recent_spends) / len(recent_spends), 2) if recent_spends else None
+    avg_cpa = round(sum(recent_cpas) / len(recent_cpas), 2) if recent_cpas else None
+    return avg_spend, avg_cpa
+
+
+def append_health_history(snapshot: Dict[str, Any], history_path: str = HEALTH_HISTORY_JSONL) -> None:
+    os.makedirs(os.path.dirname(history_path) or ".", exist_ok=True)
+    with open(history_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(snapshot, ensure_ascii=False) + "\n")
 
 
 def _num(d: Dict[str, Any], key: str) -> float:
@@ -464,10 +549,10 @@ def classify_ad_performance(
     min_chats = int(ue.get("min_chats_for_win") or 10)
     min_clicks = int(ue.get("min_clicks_for_leak") or 30)
 
-    if not ue.get("configured", True):
+    if not ue.get("configured", True) or ue.get("win_roas_threshold") is None:
         if frequency > fatigue_thresh:
             return f"FATIGUE (>{fatigue_thresh:.1f})", None, None
-        return "UNIT ECON UNCONFIGURED", None, None
+        return ("UNPROFITABLE MARGIN" if ue.get("configured") else "UNIT ECON UNCONFIGURED"), None, None
 
     win_roas = float(ue["win_roas_threshold"])
     leak_spend = ue.get("leak_spend_threshold")
@@ -544,7 +629,7 @@ def build_ads_markdown(
         ads = [a for a in ads if a.get("campaign_id") == campaign_id]
         summary = camps[0] if camps else {}
     elif cohort in ("current", "legacy"):
-        summary = aggregate_campaign_summary(camps, account_reach=acct_reach if cohort == "all" else None) if camps else {}
+        summary = aggregate_campaign_summary(camps, account_reach=(acct_reach if excluded_count == 0 else None)) if camps else {}
     else:
         summary = acc_list[0] if acc_list else (aggregate_campaign_summary(camps, account_reach=acct_reach) if camps else {})
 
@@ -565,7 +650,8 @@ def build_ads_markdown(
     wa_chats = extract_action(actions, ACTION_KEYS["wa_chat"])
     rev = extract_action(vals, ACTION_KEYS["purchase"])
     roas = (rev / spend) if spend > 0 else 0.0
-    net_rev = rev * (1.0 - ue_cfg["rto_pct"] / 100.0)
+    rto_val = ue_cfg.get("rto_pct")
+    net_rev = rev * (1.0 - float(rto_val) / 100.0) if rto_val is not None else rev
     net_roas = (net_rev / spend) if spend > 0 else 0.0
     cac_cpa = (spend / purch) if purch > 0 else 0.0
 
@@ -597,15 +683,24 @@ def build_ads_markdown(
         cid for cid, cm in camp_meta.items() if str(cm.get("effective_status") or "").upper() == "ACTIVE"
     ]
 
-    ue_banner = (
-        f"> [!IMPORTANT] **Active Unit-Economics Thresholds (`brand/products.json`):** Gross Margin `{ue_cfg['gross_margin_pct']:.1f}%` · "
-        f"Expected RTO/Return `{ue_cfg['rto_pct']:.1f}%` · **Break-Even ROAS `{ue_cfg['break_even_roas']:.2f}x`** "
-        f"(**RTO-Adjusted Break-Even `{ue_cfg['rto_adjusted_break_even_roas']:.2f}x`**) · "
-        f"Scale Win `>= {ue_cfg['win_roas_threshold']:.2f}x` (`>= {int(ue_cfg['min_purchases_for_win'])}` purchases) · "
-        f"Attribution Window: `7d_click / 1d_view` (Meta default)."
-        if ue_ok
-        else "> [!WARNING] **Cannot judge profitability:** Unit economics (`COGS` / `gross_margin_pct`) are not configured in `brand/products.json`. Add your product costs before scaling spend. Attribution Window: `7d_click / 1d_view`."
-    )
+    if ue_ok and ue_cfg.get("break_even_roas") is not None:
+        rto_lbl = f"{ue_cfg['rto_pct']:.1f}%" if ue_cfg.get("rto_pct") is not None else "unset"
+        rto_be_lbl = f"`{ue_cfg['rto_adjusted_break_even_roas']:.2f}x`" if ue_cfg.get("rto_adjusted_break_even_roas") is not None else "`n/a (RTO unset)`"
+        note_extra = f" · _Note: {ue_cfg['note']}_" if ue_cfg.get("note") else ""
+        ue_banner = (
+            f"> [!IMPORTANT] **Active Unit-Economics Thresholds (`brand/products.json`):** Gross Margin `{ue_cfg['gross_margin_pct']:.1f}%` · "
+            f"Expected RTO/Return `{rto_lbl}` · **Break-Even ROAS `{ue_cfg['break_even_roas']:.2f}x`** "
+            f"(**RTO-Adjusted Break-Even {rto_be_lbl}**) · "
+            f"Scale Win `>= {ue_cfg['win_roas_threshold']:.2f}x` (`>= {int(ue_cfg['min_purchases_for_win'])}` purchases, starter benchmark) · "
+            f"Attribution Window: `7d_click / 1d_view`{note_extra}."
+        )
+    elif ue_ok and ue_cfg.get("gross_margin_pct") is not None:
+        ue_banner = f"> [!CAUTION] **{ue_cfg.get('note') or 'Non-positive unit margin'}** · Attribution Window: `7d_click / 1d_view`."
+    else:
+        ue_banner = (
+            "> [!WARNING] **Unit economics not configured yet:** Cannot judge break-even ROAS until COGS/margin is added in `brand/products.json` "
+            "(all spend, CTR, CPC, funnel, Gross ROAS, placement & fatigue metrics are still reported below). Attribution Window: `7d_click / 1d_view`."
+        )
 
     lines.extend(
         [
@@ -663,16 +758,22 @@ def build_ads_markdown(
         if leak_msg:
             leaks.append(f"- **{ad_name}**: {leak_msg}")
 
-    days_window = DATE_PRESET_DAYS.get(date_preset, 7)
+    days_window = compute_actual_days_span(acc_list or camps or ads, date_preset)
+    trailing_spend, trailing_cpa = compute_trailing_baselines()
     health_snapshot = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "ad_account_id": data.get("ad_account_id", DEFAULT_AD_ACCOUNT),
         "date_preset": date_preset,
+        "actual_days_span": days_window,
+        "attribution_window": "7d_click / 1d_view",
+        "currency": CURRENCY or data.get("account_currency") or "unset",
         "cohort": cohort,
         "total_spend": round(spend, 2),
         "estimated_daily_spend": round(spend / max(1, days_window), 2),
+        "trailing_7d_avg_daily_spend": trailing_spend,
+        "trailing_cpa": trailing_cpa,
         "gross_roas": round(roas, 2),
-        "net_roas": round(net_roas, 2),
+        "net_roas": round(net_roas, 2) if ue_cfg.get("rto_pct") is not None else None,
         "break_even_roas": ue_cfg.get("break_even_roas"),
         "rto_adjusted_break_even_roas": ue_cfg.get("rto_adjusted_break_even_roas"),
         "target_cpa": ue_cfg.get("target_cpa"),
@@ -686,13 +787,14 @@ def build_ads_markdown(
         "learning_adsets_count": len(learning_adsets),
     }
 
+    cur_hdr = CURRENCY.strip() or str(data.get("account_currency") or "currency unset")
     if depth == "quick":
         lines.append("## 2. Campaigns by Spend")
         lines.append("")
         if not camps:
             lines.append("_No campaigns in this cohort have recorded spend yet._")
             return "\n".join(lines) + "\n", health_snapshot
-        lines.append(f"| Campaign | Spend ({CURRENCY}) | Impr | Link Clicks | LPV | WA Chats | Purchases | Gross ROAS | Net ROAS |")
+        lines.append(f"| Campaign | Spend ({cur_hdr}) | Impr | Link Clicks | LPV | WA Chats | Purchases | Gross ROAS | Net ROAS |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for c in sorted(camps, key=lambda x: _num(x, "spend"), reverse=True)[:15]:
             cs = _num(c, "spend")
@@ -701,10 +803,10 @@ def build_ads_markdown(
             cwa = extract_action(c.get("actions", []), ACTION_KEYS["wa_chat"])
             cr = extract_action(c.get("action_values", []), ACTION_KEYS["purchase"])
             croas = (cr / cs) if cs > 0 else 0.0
-            cnet = croas * (1.0 - ue_cfg["rto_pct"] / 100.0)
+            cnet_str = f"{(croas * (1.0 - ue_cfg['rto_pct'] / 100.0)):.2f}x" if ue_cfg.get("rto_pct") is not None else "n/a (RTO unset)"
             lines.append(
                 f"| {c.get('campaign_name','?')} | {cs:,.2f} | {int(_num(c,'impressions')):,} | "
-                f"{int(_num(c,'inline_link_clicks')):,} | {int(clpv)} | {int(cwa)} | {int(cp)} | {croas:.2f}x | {cnet:.2f}x |"
+                f"{int(_num(c,'inline_link_clicks')):,} | {int(clpv)} | {int(cwa)} | {int(cp)} | {croas:.2f}x | {cnet_str} |"
             )
         return "\n".join(lines) + "\n", health_snapshot
 
@@ -862,7 +964,7 @@ def main() -> None:
     brand_tokens = load_json_if_exists(str(studio_paths.BRAND_TOKENS_JSON))
     CURRENCY = resolve_analytics_currency(brand_tokens, env)
     default_acc = env.get("META_AD_ACCOUNT_ID") or os.getenv("META_AD_ACCOUNT_ID") or DEFAULT_AD_ACCOUNT
-    campaign_prefix = env.get("CAMPAIGN_PREFIX") or os.getenv("CAMPAIGN_PREFIX") or "BMS"
+    campaign_prefix = env.get("CAMPAIGN_PREFIX") or os.getenv("CAMPAIGN_PREFIX") or str(brand_tokens.get("campaign_prefix") or "")
     graph_base = meta_graph_url(env)
 
     parser = argparse.ArgumentParser(description="Unified Meta Ads & Organic Analytics reporter with unit economics & pagination.")
@@ -938,6 +1040,7 @@ def main() -> None:
         os.makedirs(os.path.dirname(LATEST_HEALTH_JSON), exist_ok=True)
         with open(LATEST_HEALTH_JSON, "w", encoding="utf-8") as f:
             json.dump(health_snapshot, f, indent=2)
+        append_health_history(health_snapshot)
 
     print(f"Saved analytics report -> {out_path}")
 

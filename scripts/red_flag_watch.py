@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -21,8 +22,20 @@ from typing import Any, Dict, List
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import ops  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
-RULES_PATH = ROOT / "ops" / "red_flag_rules.json"
+RULES_PATH = studio_paths.RED_FLAG_RULES_JSON
+
+
+def _path_under(root: Path, canonical: Path) -> Path:
+    """Resolve a canonical studio_paths Path cleanly under custom test `root` or default ROOT."""
+    if root == studio_paths.ROOT:
+        return canonical
+    try:
+        rel = canonical.relative_to(studio_paths.ROOT)
+        return root / rel
+    except ValueError:
+        return canonical
 
 
 def check_env_presence(rules: Dict[str, Any], root: Path = ROOT) -> Dict[str, bool]:
@@ -55,7 +68,7 @@ def collect_flags(rules: Dict[str, Any], root: Path = ROOT) -> List[Dict[str, st
     th = rules.get("thresholds", {})
 
     # 1. Shopify pricing bugs & missing SKU assets
-    products_path = root / "brand" / "products.json"
+    products_path = _path_under(root, studio_paths.PRODUCTS_JSON)
     if products_path.exists():
         prods = json.loads(products_path.read_text(encoding="utf-8"))
         bugs = int(prods.get("pricing_bugs_count", 0) or 0)
@@ -283,7 +296,33 @@ def collect_flags(rules: Dict[str, Any], root: Path = ROOT) -> List[Dict[str, st
                 }
             )
 
-        # 3-extra: 3x spend spike, CPA +50% spike, and PAUSED -> ACTIVE without approval (#12)
+        # 3-extra: Spend-cap-not-set critical alert, 3x spend spike, CPA +50% spike, and PAUSED -> ACTIVE without approval (#12, #13, #16)
+        goals_p = _path_under(root, studio_paths.GOALS_MD)
+        goals_txt = goals_p.read_text(encoding="utf-8", errors="ignore") if goals_p.exists() else ""
+        has_goals_cap = bool(
+            re.search(r"Daily\s+Budget\s+Cap\s*:?\*?\*?\s*(?:[₹$£€¥]|Rs\.?)?\s*[1-9][0-9,]*(?:\.[0-9]+)?\s*[A-Z]{3}\b", goals_txt, flags=re.IGNORECASE)
+        )
+        bt_p = _path_under(root, studio_paths.BRAND_TOKENS_JSON)
+        has_token_cap = False
+        if bt_p.exists():
+            try:
+                bt_d = json.loads(bt_p.read_text(encoding="utf-8"))
+                has_token_cap = bool(float(((bt_d.get("market") or {}).get("daily_budget_cap") or 0)) > 0)
+            except Exception:
+                has_token_cap = False
+        if not has_goals_cap and not has_token_cap and max_daily_spend <= 0 and max_reg_budget <= 0:
+            findings.append(
+                {
+                    "category": "paid_media",
+                    "severity": "critical",
+                    "title": "Paid media daily spend cap is not configured",
+                    "detail": "No Daily Budget Cap found in ops/goals.md, brand/brand_tokens.json, or ops/red_flag_rules.json.",
+                    "owning_pod": "execution-pod",
+                    "owner_hat": "CEO",
+                    "proposed_fix": "Set 'Daily Budget Cap: <amount> <CURRENCY>' in ops/goals.md (or market.daily_budget_cap in brand/brand_tokens.json).",
+                }
+            )
+
         spend_mult = float(pm_cfg.get("spend_spike_multiplier", 3.0) or 3.0)
         baseline_daily = float(ah.get("trailing_7d_avg_daily_spend") or 0)
         if baseline_daily > 0 and est_daily >= baseline_daily * spend_mult:
@@ -301,14 +340,16 @@ def collect_flags(rules: Dict[str, Any], root: Path = ROOT) -> List[Dict[str, st
 
         cpa_mult = float(pm_cfg.get("cpa_spike_multiplier", 1.5) or 1.5)
         cur_cpa = float(ah.get("cac_cpa") or 0)
-        ref_cpa = float(ah.get("target_cpa") or ah.get("trailing_cpa") or 0)
+        trailing_cpa = float(ah.get("trailing_cpa") or 0)
+        ref_cpa = trailing_cpa if trailing_cpa > 0 else float(ah.get("target_cpa") or 0)
+        ref_label = "previous period" if trailing_cpa > 0 else "target"
         if cur_cpa > 0 and ref_cpa > 0 and cur_cpa >= ref_cpa * cpa_mult:
             findings.append(
                 {
                     "category": "paid_media",
                     "severity": "high",
-                    "title": f"Cost per purchase spike: CPA ({cur_cpa:.2f}) is >= +50% above target ({ref_cpa:.2f})",
-                    "detail": f"Current CPA {cur_cpa:.2f} exceeds {cpa_mult:.2f}x reference CPA {ref_cpa:.2f}.",
+                    "title": f"Cost per purchase spike: CPA ({cur_cpa:.2f}) is >= +50% above {ref_label} ({ref_cpa:.2f})",
+                    "detail": f"Current CPA {cur_cpa:.2f} exceeds {cpa_mult:.2f}x {ref_label} CPA {ref_cpa:.2f}.",
                     "owning_pod": "execution-pod",
                     "owner_hat": "Strategist",
                     "proposed_fix": "Audit adset targeting, landing page drop-off, and creative CTR.",
@@ -316,23 +357,57 @@ def collect_flags(rules: Dict[str, Any], root: Path = ROOT) -> List[Dict[str, st
             )
 
         if pm_cfg.get("flag_unapproved_active_campaigns", True):
-            active_ids = [str(x) for x in (ah.get("active_campaign_ids") or []) if x]
+            active_ids = [str(x).strip() for x in (ah.get("active_campaign_ids") or []) if str(x).strip()]
             if active_ids:
-                appr_path = root / "ops" / "approvals.csv"
-                appr_blob = appr_path.read_text(encoding="utf-8", errors="ignore") if appr_path.exists() else ""
-                unapproved = [cid for cid in active_ids if cid not in appr_blob]
+                appr_path = _path_under(root, studio_paths.APPROVALS_CSV)
+                appr_rows = ops.read_csv(appr_path) if appr_path.exists() else []
+                approved_campaign_ids = set()
+                for ar in appr_rows:
+                    if str(ar.get("status") or "").strip().lower() != "approve":
+                        continue
+                    for col in ("work_item", "id", "campaign_id"):
+                        val = str(ar.get(col) or "").strip()
+                        if val:
+                            approved_campaign_ids.add(val)
+                unapproved = [cid for cid in active_ids if cid not in approved_campaign_ids]
                 if unapproved:
                     findings.append(
                         {
                             "category": "paid_media",
                             "severity": "critical",
                             "title": f"Unapproved ACTIVE Meta campaign(s) detected: {', '.join(unapproved[:5])}",
-                            "detail": "Campaign(s) are ACTIVE on Meta without a matching approval record in ops/approvals.csv.",
+                            "detail": "Campaign(s) are ACTIVE on Meta without a matching 'Approve' row in ops/approvals.csv.",
                             "owning_pod": "execution-pod",
                             "owner_hat": "CEO",
-                            "proposed_fix": "Pause unapproved campaigns in Meta Ads Manager or log explicit human approval.",
+                            "proposed_fix": "Pause unapproved campaigns in Meta Ads Manager or log explicit human approval in ops/approvals.csv.",
                         }
                     )
+
+    # 3b. Due Queued Instagram Posts reminder (surfaces in BOTH chat pulse and Local HQ) (#23)
+    sq_path = _path_under(root, studio_paths.SOCIAL_QUEUE_CSV)
+    if sq_path.exists():
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        due_ig = []
+        for srow in ops.read_csv(sq_path):
+            if str(srow.get("approval_status") or "").strip() != "IG_QUEUED_FOR_SCHEDULED_TIME":
+                continue
+            if str(srow.get("ig_post_id") or "").strip():
+                continue
+            sched_str = str(srow.get("scheduled_time") or "").strip()
+            pid = str(srow.get("post_id") or "?")
+            due_ig.append(f"{pid} ({sched_str})")
+        if due_ig:
+            findings.append(
+                {
+                    "category": "social",
+                    "severity": "medium",
+                    "title": f"{len(due_ig)} queued Instagram post(s) waiting for publish-due-ig",
+                    "detail": f"Queued IG post(s): {', '.join(due_ig[:5])}. Meta API requires running publish-due-ig at scheduled time.",
+                    "owning_pod": "execution-pod",
+                    "owner_hat": "CEO",
+                    "proposed_fix": "Run `python scripts/meta_organic_scheduler.py --action publish-due-ig --post-id <ID> --content-hash <HASH> --confirm-live` when due.",
+                }
+            )
 
     # 4. Studio Ops: stale pending approvals
     max_wait_h = float(th.get("studio_ops", {}).get("approval_waiting_max_hours", 48))

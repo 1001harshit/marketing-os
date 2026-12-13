@@ -17,7 +17,7 @@ import mimetypes
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -45,7 +45,7 @@ def _api_ver(env: Optional[Dict[str, str]] = None) -> str:
     return shopify_api_version(env if env is not None else load_env())
 
 
-def _currency_cfg(env: Optional[Dict[str, str]] = None) -> Tuple[str, float]:
+def _currency_cfg(env: Optional[Dict[str, str]] = None) -> Tuple[str, Optional[float]]:
     e = env if env is not None else load_env()
     tok: Dict[str, Any] = {}
     if studio_paths.BRAND_TOKENS_JSON.exists():
@@ -60,12 +60,14 @@ def _currency_cfg(env: Optional[Dict[str, str]] = None) -> Tuple[str, float]:
         or os.getenv("BRAND_CURRENCY_SYMBOL")
         or ""
     )
-    raw_thresh = e.get("FREE_SHIPPING_THRESHOLD") or os.getenv("FREE_SHIPPING_THRESHOLD") or str(tok.get("free_shipping_threshold") or "0")
+    raw_thresh = e.get("FREE_SHIPPING_THRESHOLD") or os.getenv("FREE_SHIPPING_THRESHOLD") or tok.get("free_shipping_threshold")
+    if raw_thresh in (None, "", "0", 0, 0.0):
+        return cur, None
     try:
-        thresh = float(raw_thresh)
-    except ValueError:
-        thresh = 0.0
-    return cur, thresh
+        val = float(raw_thresh)
+        return cur, (val if val > 0 else None)
+    except (ValueError, TypeError):
+        return cur, None
 
 
 def resolve_shopify_credentials(env: Dict[str, str]) -> Tuple[str, str, List[str]]:
@@ -175,21 +177,20 @@ def action_verify(domain: str, token: str, scopes: List[str]) -> None:
 
 def fetch_all_checkouts_and_orders_non_pii(domain: str, token: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fetch paginated non-PII orders and abandoned checkouts across REST + ShopifyQL."""
-    try:
-        orders = rest_paginate(
-            domain,
-            token,
-            "orders.json",
-            result_key="orders",
-            params={
-                "status": "any",
-                "limit": 250,
-                "fields": "id,created_at,total_price,subtotal_price,financial_status,cancelled_at,shipping_lines,line_items,landing_site,referring_site",
-            },
-            max_pages=10,
-        )
-    except Exception:
-        orders = []
+    since_iso = (datetime.now(timezone.utc) - timedelta(days=180)).strftime("%Y-%m-%dT00:00:00Z")
+    orders = rest_paginate(
+        domain,
+        token,
+        "orders.json",
+        result_key="orders",
+        params={
+            "status": "any",
+            "created_at_min": since_iso,
+            "limit": 250,
+            "fields": "id,created_at,total_price,subtotal_price,financial_status,cancelled_at,shipping_lines,line_items,landing_site,referring_site",
+        },
+        max_pages=50,
+    )
 
     existing_ids = {str(o.get("id")) for o in orders if o.get("id")}
 
@@ -207,17 +208,14 @@ def fetch_all_checkouts_and_orders_non_pii(domain: str, token: str) -> Tuple[Lis
             orders.append({"id": oid, "total_price": ts, "subtotal_price": ts, "financial_status": "shopifyql_unverified", "cancelled_at": None, "shipping_lines": [], "line_items": []})
             existing_ids.add(oid)
 
-    try:
-        checkouts = rest_paginate(
-            domain,
-            token,
-            "checkouts.json",
-            result_key="checkouts",
-            params={"limit": 250, "fields": "id,created_at,total_price,subtotal_price,shipping_line,landing_site"},
-            max_pages=10,
-        )
-    except Exception:
-        checkouts = []
+    checkouts = rest_paginate(
+        domain,
+        token,
+        "checkouts.json",
+        result_key="checkouts",
+        params={"created_at_min": since_iso, "limit": 250, "fields": "id,created_at,total_price,subtotal_price,shipping_line,landing_site"},
+        max_pages=50,
+    )
 
     return orders, checkouts
 
@@ -578,16 +576,18 @@ def action_sync_products(domain: str, token: str) -> None:
     if studio_paths.PRODUCTS_JSON.exists():
         with open(studio_paths.PRODUCTS_JSON, "r", encoding="utf-8") as f:
             prev = json.load(f)
-        prev_store_ue = prev.get("store_unit_economics") or {}
-        for p in prev.get("products", []):
-            h = p.get("handle")
-            if h:
-                prev_handles.add(h)
-                if p.get("unit_economics"):
-                    prev_prod_ue[h] = p["unit_economics"]
-            for v in p.get("variants", []):
-                if v.get("id") and v.get("cogs") is not None:
-                    prev_var_cogs[str(v["id"])] = float(v["cogs"])
+        # Never carry fake placeholder template unit economics over into a real Shopify sync (#5)!
+        if not prev.get("_example_notice"):
+            prev_store_ue = prev.get("store_unit_economics") or {}
+            for p in prev.get("products", []):
+                h = p.get("handle")
+                if h:
+                    prev_handles.add(h)
+                    if p.get("unit_economics"):
+                        prev_prod_ue[h] = p["unit_economics"]
+                for v in p.get("variants", []):
+                    if v.get("id") and v.get("cogs") is not None:
+                        prev_var_cogs[str(v["id"])] = float(v["cogs"])
 
     pricing_bugs: List[Dict[str, Any]] = []
     duplicates: List[Dict[str, str]] = []
@@ -692,9 +692,9 @@ def action_sync_products(domain: str, token: str) -> None:
                     "window_days": 14,
                     "min_days_between_reminders": 14,
                     "scale_by_qty": True,
-                    "template_name": "repurchase_reminder_v1",
-                    "language_code": "en",
-                    "offer_hook": "Time to restock — enjoy Free Shipping on your next order",
+                    "template_name": "",
+                    "language_code": "",
+                    "offer_hook": "",
                     "product_url": p["product_url"],
                 }
                 added_wa.append(h)
@@ -711,6 +711,11 @@ def action_compare_dropoff(domain: str, token: str, threshold_inr: Optional[floa
     """Compare checkout abandonment below vs. at/above threshold cart value (strictly non-PII)."""
     cur, default_thresh = _currency_cfg()
     thresh = threshold_inr if threshold_inr is not None else default_thresh
+    if thresh is None or thresh <= 0:
+        raise ValueError(
+            "Free-shipping / cart-value threshold is required for compare-dropoff (no silent 0 default). "
+            "Pass --threshold <amount> or set FREE_SHIPPING_THRESHOLD in .env / brand_tokens.json."
+        )
     orders, checkouts = fetch_all_checkouts_and_orders_non_pii(domain, token)
 
     lines = [

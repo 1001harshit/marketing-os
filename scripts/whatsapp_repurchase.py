@@ -239,14 +239,15 @@ def parse_date(val: str) -> Optional[date]:
 
 def build_meta_template_payload(row: Dict[str, str]) -> Dict[str, Any]:
     """Build the EXACT Meta WhatsApp Cloud API JSON payload (used for both preview and live POST)."""
-    first_name = (row.get("customer_name") or "there").strip().split()[0]
+    raw_name = (row.get("customer_name") or "").strip()
+    first_name = raw_name.split()[0] if raw_name else ""
     return {
         "messaging_product": "whatsapp",
         "to": row["phone_e164"],
         "type": "template",
         "template": {
-            "name": row.get("template_name") or "repurchase_reminder_v1",
-            "language": {"code": row.get("language_code") or "en"},
+            "name": (row.get("template_name") or "").strip() or "repurchase_reminder_v1",
+            "language": {"code": (row.get("language_code") or "").strip() or "en"},
             "components": [
                 {
                     "type": "body",
@@ -268,15 +269,17 @@ def render_payload_preview(payload: Dict[str, Any]) -> str:
     tmpl = payload.get("template") or {}
     params = (((tmpl.get("components") or [{}])[0]).get("parameters") or [])
     vals = [str(p.get("text", "")) for p in params]
-    name = vals[0] if len(vals) > 0 else "there"
+    name = vals[0].strip() if len(vals) > 0 else ""
     prod = vals[1] if len(vals) > 1 else ""
     days = vals[2] if len(vals) > 2 else ""
     hook = vals[3] if len(vals) > 3 else ""
     url = vals[4] if len(vals) > 4 else ""
+    greet = f"Hi {name}," if name else "Hi,"
+    body_mid = f"it has been about {days} days since your {prod} order." if (days and prod) else ""
+    reorder_line = f"\nLink: {url}" if url else ""
     return (
         f"[Template: {tmpl.get('name')} ({(tmpl.get('language') or {}).get('code')})]\n"
-        f"Hi {name}, it has been about {days} days since your {prod} order. {hook}\n"
-        f"Reorder: {url}\nReply STOP to opt out."
+        f"{greet} {body_mid} {hook}".strip() + f"{reorder_line}\nReply STOP to opt out."
     )
 
 
@@ -427,7 +430,7 @@ def plan_due_reminders(
             grouped_by_phone.setdefault(phone_e164, []).append(
                 {
                     "order_id": order_id,
-                    "customer_name": (row.get("customer_name") or "there").strip(),
+                    "customer_name": (row.get("customer_name") or "").strip(),
                     "phone_e164": phone_e164,
                     "sku_id": sku_id,
                     "product_name": rule["product_name"],
@@ -435,9 +438,9 @@ def plan_due_reminders(
                     "qty": qty,
                     "repurchase_days": rep_days,
                     "days_since_purchase": days_since,
-                    "template_name": rule.get("template_name", "repurchase_reminder_v1"),
-                    "language_code": rule.get("language_code", "en"),
-                    "offer_hook": rule.get("offer_hook", "Time to restock your routine."),
+                    "template_name": rule.get("template_name", ""),
+                    "language_code": rule.get("language_code", ""),
+                    "offer_hook": rule.get("offer_hook", ""),
                     "product_url": rule.get("product_url", ""),
                     "opt_in_source": opt_src,
                     "opt_in_timestamp": opt_ts,

@@ -8,7 +8,7 @@ This guide shows you **where to get your free Official Meta API keys in 5 minute
 
 | Content Type | Can You Review on Meta Before It Goes Live? | Where & How You Review It |
 |---|---|---|
-| **1. Paid Meta Campaigns (`RC / VC / LC / PC` + Catalog/DPA on IG & FB)**<br>*(RC = Reach, VC = Views, LC = Link Clicks, PC = Purchase Conversions, including Advantage+ Catalog Prospecting & Dynamic Retargeting via Product Sets)* | **YES — 100% Native inside Meta Ads Manager** | Our script creates every Campaign, Ad Set, Creative, and Ad in **`PAUSED` status** (capped by `ops/red_flag_rules.json`). Open [Meta Ads Manager](https://adsmanager.facebook.com) to preview how the ad renders in Instagram Feed, Stories, and Reels. **$0 is spent** until you toggle it to **Active**. |
+| **1. Paid Meta Campaigns (`RC / VC / LC / PC` + Catalog/DPA on IG & FB)**<br>*(RC = Reach, VC = Views, LC = Link Clicks, PC = Purchase Conversions, including Advantage+ Catalog Prospecting & Dynamic Retargeting via Product Sets)* | **YES — 100% Native inside Meta Ads Manager** | Stages blueprints locally (`--stage-only`) or creates Campaign, Ad Set, Creative, and Ad in **`PAUSED` status** (`--push-full-paused`, capped by `ops/goals.md` / `brand/brand_tokens.json`). Open [Meta Ads Manager](https://adsmanager.facebook.com) (or the generated preview HTML) to inspect how the ad renders. **\$0 is spent** until you toggle it to **Active**. |
 | **2. Facebook Page Organic Posts & Reels** | **YES — 100% Native inside Meta Business Suite** | The Facebook Page API natively supports `published=false` (`DRAFT` or `SCHEDULED`). When our script pushes a Facebook post in Draft/Scheduled mode, it appears directly inside **[Meta Business Suite → Content → Drafts / Planner](https://business.facebook.com/latest/content_calendar)** where you can inspect, edit, or approve it before it goes public. |
 | **3. Instagram Organic Posts, Carousels & Reels** | **YES — Local Visual Review Queue** *(Note: Meta's Instagram Graph API does not offer a native IG App "Drafts" tab or future scheduling)* | Posts are staged in `outputs/social_schedule_queue.csv` with `status = PENDING_APPROVAL` and rendered in `outputs/social_queue_preview.html` with a per-item `content_hash`. Nothing publishes to Instagram until you approve that exact item & hash in chat or Local HQ. For mixed `IG+FB` future schedules, Facebook is scheduled natively while Instagram is queued (`IG_QUEUED_FOR_SCHEDULED_TIME`). |
 
@@ -40,7 +40,7 @@ You have two ways to generate your token:
 #### Option B: Long-Lived System User Token via Business Settings (Recommended for Production)
 *(Note: System User tokens can be configured for 60-day expiry or long-lived rotation in Business Settings; review permissions and rotate periodically.)*
 1. Go to **[https://business.facebook.com/settings/system-users](https://business.facebook.com/settings/system-users)**.
-2. Click **Add** to create a System User (Role: `Admin`), click **Assign Assets** (assign your Brand Page, Ad Account, and Instagram Account), and click **Generate New Token** with the same permissions above. This token **never expires**.
+2. Click **Add** to create a System User (Role: `Admin`), click **Assign Assets** (assign your Brand Page, Ad Account, and Instagram Account), and click **Generate New Token** with the same permissions above. System User tokens are **long-lived** (note: Meta can still expire or revoke tokens on security/policy changes).
 
 ### Step 3: Run the Auto-Discovery Script
 Once you paste `META_ACCESS_TOKEN` into `.env`, run:
