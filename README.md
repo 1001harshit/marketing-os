@@ -1,4 +1,4 @@
-# Brand Marketing Studio
+# Marketing-OS
 
 > **Your AI Marketing Studio for Strategy, Content & Operations — 3 collaborating agent pods and ready-to-plug-in skills for Gemini, Claude Code & Codex (Docker-isolated).**
 
