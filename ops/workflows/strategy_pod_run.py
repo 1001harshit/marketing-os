@@ -3,12 +3,13 @@
 Pod 1 of 3: market_researcher || business_analyst (separate files -> merged dossier) ->
 ai_creative_strategist -> growth_planner -> blind red_team_reviewer.
 
-Runner note:
-  This script uses Antigravity's `run_workflow` DSL (`agent`, `parallel`, `phase`, `log`).
-  In Claude Code or Codex, follow `.agents/skills/strategy-pod/SKILL.md` directly — no extra workflow runner needed.
+Runner note (OPTIONAL):
+  Parallel batch workflows are completely optional. This script uses Antigravity's `run_workflow` DSL (`agent`, `parallel`, `phase`, `log`).
+  In Claude Code, Codex, or interactive chat, follow `.agents/skills/strategy-pod/SKILL.md` directly — no extra workflow runner needed.
 
 Features:
   - Parallel agents write separate files (`01_market_research.md`, `02_business_audit.md`) merged deterministically into `research_dossier.md`.
+  - Runs 1 automatic feedback/revision pass (`max_revisions=1` default, pass `0` to disable) where `growth_planner` addresses `red_team_reviewer` risks in `strategy_plan_v2.md`.
   - Saves step progress & errors to `{run_folder}/RUN.json`, retries a failed step once, and resumes from the last finished step on re-run.
 """
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ run_folder = args["run_folder"]
 sku = args.get("sku", "all")
 focus = args.get("focus", "campaign")
 goal_notes = args.get("goal_notes", "None provided")
+max_revisions = max(0, int(args.get("max_revisions", 1)))
 
 run_dir = Path(run_folder)
 run_dir.mkdir(parents=True, exist_ok=True)
@@ -167,7 +169,27 @@ if "step_4_red_team" not in state.get("completed_steps", {}):
 else:
     red_team = (run_dir / "red_team_review.md").read_text(encoding="utf-8") if (run_dir / "red_team_review.md").exists() else ""
 
+# Step 5: 1-pass automatic feedback loop (Growth Planner strengthens plan from Red-Team risks)
+final_plan = plan
+if max_revisions >= 1:
+    if "step_5_plan_v2" not in state.get("completed_steps", {}):
+        phase("5. Feedback Loop (1-Pass Revision: Growth Planner addresses Red-Team Risks)")
+        try:
+            final_plan = await _run_agent_with_retry(
+                f"{read_hb('strategy/growth_planner')}\n\n"
+                f"REVISION PASS (1/1): Read {run_folder}/strategy_plan.md and the blind Red-Team critique in {run_folder}/red_team_review.md.\n"
+                f"Address every valid risk with concrete mitigations (budget guards, clearer hypotheses, fallback angles) and write the upgraded "
+                f"{run_folder}/strategy_plan_v2.md + {run_folder}/agents/04_growth_planner_v2/thinking.md.",
+                role="Growth Planner (Revision)",
+            )
+            _record_step(state, "step_5_plan_v2", "completed", ["strategy_plan_v2.md"])
+        except Exception as exc:
+            _record_step(state, "step_5_plan_v2", "failed", error=str(exc))
+            raise
+    else:
+        final_plan = (run_dir / "strategy_plan_v2.md").read_text(encoding="utf-8") if (run_dir / "strategy_plan_v2.md").exists() else plan
+
 state["status"] = "Completed"
 _save_run(state)
-log(f"Strategy Pod complete for {run_folder}; RUN.json saved and ready for handoff to creative-pod.")
-{"run_folder": run_folder, "plan_summary": str(plan)[:400], "red_team": str(red_team)[:400]}
+log(f"Strategy Pod complete for {run_folder} (with 1-pass Red-Team revision); RUN.json saved.")
+{"run_folder": run_folder, "plan_summary": str(final_plan)[:400], "red_team": str(red_team)[:400]}

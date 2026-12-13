@@ -3,9 +3,9 @@
 Pod 3 of 3: website_cro_ops -> media_planner (T3 PAUSED staging + T4 Owner hard lock)
 -> performance_analyst (measure mode after live launch).
 
-Runner note:
-  This script uses Antigravity's `run_workflow` DSL (`agent`, `phase`, `log`).
-  In Claude Code or Codex, follow `.agents/skills/execution-pod/SKILL.md` directly — no extra workflow runner needed.
+Runner note (OPTIONAL):
+  Parallel batch workflows are completely optional. This script uses Antigravity's `run_workflow` DSL (`agent`, `phase`, `log`).
+  In Claude Code, Codex, or interactive chat, follow `.agents/skills/execution-pod/SKILL.md` directly — no extra workflow runner needed.
 
 Features:
   - Saves step progress & errors to `{run_folder}/RUN.json`, retries a failed step once, and resumes from the last finished step on re-run.
