@@ -86,9 +86,10 @@ def harvest_live_meta(limit_posts: int = 12) -> List[Dict[str, str]]:
     ig_id = _load_env_key("IG_USER_ID") or _load_env_key("META_IG_BUSINESS_ID")
     if not token or not ig_id:
         return []
-    import requests
-    url = f"https://graph.facebook.com/v21.0/{ig_id}/media"
-    resp = requests.get(
+    from http_client import meta_graph_url, request_with_retry
+    url = f"{meta_graph_url()}/{ig_id}/media"
+    resp = request_with_retry(
+        "GET",
         url,
         params={"fields": "id,caption,timestamp,comments{text,username,timestamp}", "limit": limit_posts, "access_token": token},
         timeout=30,

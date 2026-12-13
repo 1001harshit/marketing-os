@@ -1,8 +1,12 @@
 import os
-import requests
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from http_client import meta_graph_url, request_with_retry  # noqa: E402
 
 ENV_PATH = ".env"
-GRAPH_URL = "https://graph.facebook.com/v21.0"
 
 STATUS_MAP = {
     1: "ACTIVE",
@@ -37,10 +41,13 @@ def main():
         print("    Please paste your token into .env (see docs/META_SETUP_GUIDE.md), then re-run.")
         return
 
+    graph_base = meta_graph_url(env)
     print("1. Verifying META_ACCESS_TOKEN (hidden) & discovering linked Pages + Instagram accounts...")
-    r_pages = requests.get(
-        f"{GRAPH_URL}/me/accounts",
-        params={"fields": "id,name,instagram_business_account{id,username}", "access_token": token}
+    r_pages = request_with_retry(
+        "GET",
+        f"{graph_base}/me/accounts",
+        params={"fields": "id,name,instagram_business_account{id,username}", "access_token": token},
+        timeout=30,
     ).json()
 
     if "error" in r_pages:
@@ -54,12 +61,14 @@ def main():
             print(f"     Linked Instagram Business Account: @{ig.get('username')} (IG_USER_ID={ig.get('id')})")
 
     print("\n2. Auditing linked Meta Ad Accounts (Status, Payment Method, Pixels & Recent Campaigns)...")
-    r_ads = requests.get(
-        f"{GRAPH_URL}/me/adaccounts",
+    r_ads = request_with_retry(
+        "GET",
+        f"{graph_base}/me/adaccounts",
         params={
             "fields": "id,name,currency,account_status,amount_spent,balance,funding_source_details,adspixels{id,name,last_fired_time},campaigns.limit(5){id,name,status,objective,created_time}",
             "access_token": token
-        }
+        },
+        timeout=30,
     ).json()
 
     for acc in r_ads.get("data", []):

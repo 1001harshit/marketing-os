@@ -133,5 +133,10 @@ def main() -> int:
     return 0
 
 
+def test_sanitization_and_zero_secrets() -> None:
+    """Pytest-collectable entry point verifying zero secrets, PII, or git-tracked .env (#13)."""
+    assert main() == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

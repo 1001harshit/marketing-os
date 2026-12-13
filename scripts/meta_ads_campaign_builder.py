@@ -29,14 +29,15 @@ from compliance_check import (  # noqa: E402
     assert_not_placeholder,
     check_placeholder_value,
 )
-from http_client import meta_graph_url, request_with_retry  # noqa: E402
+from http_client import meta_graph_url, request_with_retry, upload_file_bytes  # noqa: E402
 from meta_catalog_manager import (  # noqa: E402
     build_product_set_filter,
     discover_catalog_id,
     resolve_sku_group_ids,
 )
+import paths as studio_paths  # noqa: E402
 
-CAMPAIGNS_CSV = "outputs/meta_campaigns_registry.csv"
+CAMPAIGNS_CSV = str(studio_paths.META_CAMPAIGNS_CSV)
 
 CAMPAIGN_TYPE_MAP: Dict[str, Dict[str, str]] = {
     "CTWA": {
@@ -141,25 +142,112 @@ def is_video_file(path_str: str) -> bool:
 def resolve_target_countries(cli_countries: str, brand_tokens: Dict[str, Any], env: Dict[str, str]) -> List[str]:
     """
     Resolve ISO-2 target countries without ever silently defaulting to 'US'.
-    Order: --countries -> brand/brand_tokens.json (default_ad_countries / default_country) -> .env (DEFAULT_AD_COUNTRIES).
+    Order: --countries -> brand_tokens.json (market.country_iso2 / default_country) -> .env (DEFAULT_AD_COUNTRIES).
     """
+    market = brand_tokens.get("market") or {}
     raw = (
         (cli_countries or "").strip()
-        or str(brand_tokens.get("default_ad_countries") or brand_tokens.get("default_country") or "").strip()
+        or str(market.get("country_iso2") or brand_tokens.get("default_ad_countries") or brand_tokens.get("default_country") or "").strip()
         or (env.get("DEFAULT_AD_COUNTRIES") or os.environ.get("DEFAULT_AD_COUNTRIES") or "").strip()
     )
     if not raw:
         raise ValueError(
-            "Target country is required (no silent 'US' default). Pass --countries <ISO2> (e.g. --countries IN or --countries US), "
-            "set 'default_country' in brand/brand_tokens.json, or set DEFAULT_AD_COUNTRIES in local .env."
+            "Target country is required (no silent 'US' default). Pass --countries <ISO2> (e.g. --countries IN or --countries GB), "
+            "set 'market.country_iso2' in brand/brand_tokens.json, or set DEFAULT_AD_COUNTRIES in local .env."
         )
     codes = [c.strip().upper() for c in raw.split(",") if c.strip()]
     invalid = [c for c in codes if not ISO_COUNTRY_RE.match(c)]
     if not codes or invalid:
         raise ValueError(
-            f"Invalid ISO-3166-1 alpha-2 country code(s): {invalid or raw}. Expected 2-letter codes like 'IN' or 'US,CA'."
+            f"Invalid ISO-3166-1 alpha-2 country code(s): {invalid or raw}. Expected 2-letter codes like 'IN' or 'GB,IE'."
         )
     return codes
+
+
+def resolve_budget_cap() -> Optional[float]:
+    """Read max daily budget cap from ops/red_flag_rules.json (if configured)."""
+    if studio_paths.RED_FLAG_RULES_JSON.exists():
+        try:
+            rules = json.loads(studio_paths.RED_FLAG_RULES_JSON.read_text(encoding="utf-8"))
+            cap = (rules.get("thresholds") or {}).get("paid_media", {}).get("max_daily_spend")
+            if cap is not None and float(cap) > 0:
+                return float(cap)
+        except Exception:
+            pass
+    return None
+
+
+def resolve_regions_via_meta(region_names: List[str], countries: List[str], token: str, graph_base: str) -> List[str]:
+    """Look up Meta numeric geo region keys via /search?type=adgeolocation; fail loudly if any cannot be resolved."""
+    keys: List[str] = []
+    unresolved: List[str] = []
+    for name in region_names:
+        resp = request_with_retry(
+            "GET",
+            f"{graph_base}/search",
+            params={"type": "adgeolocation", "location_types": '["region"]', "q": name, "country_code": countries[0], "access_token": token},
+            timeout=20,
+        ).json()
+        hits = resp.get("data") or []
+        match = next((h for h in hits if str(h.get("name", "")).lower() == name.lower()), hits[0] if hits else None)
+        if match and match.get("key"):
+            keys.append(str(match["key"]))
+        else:
+            unresolved.append(name)
+    if unresolved:
+        raise ValueError(f"Could not resolve Meta geo region(s) via /search?type=adgeolocation: {unresolved}. Refusing to silently drop regions.")
+    return keys
+
+
+def resolve_interests_via_meta(interest_names: List[str], token: str, graph_base: str) -> List[str]:
+    """Look up Meta numeric interest IDs via /search?type=adinterest; fail loudly if any cannot be resolved."""
+    ids: List[str] = []
+    unresolved: List[str] = []
+    for name in interest_names:
+        resp = request_with_retry(
+            "GET",
+            f"{graph_base}/search",
+            params={"type": "adinterest", "q": name, "access_token": token},
+            timeout=20,
+        ).json()
+        hits = resp.get("data") or []
+        if hits and hits[0].get("id"):
+            ids.append(str(hits[0]["id"]))
+        else:
+            unresolved.append(name)
+    if unresolved:
+        raise ValueError(f"Could not resolve Meta interest(s) via /search?type=adinterest: {unresolved}. Refusing to silently drop interests.")
+    return ids
+
+
+def upsert_campaign_registry_row(row_dict: Dict[str, Any], csv_path: str = CAMPAIGNS_CSV) -> None:
+    """Persist campaign/adset/ad IDs immediately to registry CSV (updating by run_id if present)."""
+    headers = [
+        "created_at", "run_id", "type", "format", "campaign_name", "objective",
+        "optimization_goal", "daily_budget", "media_summary", "status",
+        "meta_campaign_id", "meta_adset_id", "meta_creative_id", "meta_ad_id",
+        "error", "blueprint_file",
+    ]
+    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+    rows: List[Dict[str, str]] = []
+    if os.path.exists(csv_path):
+        with open(csv_path, "r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    updated = False
+    for r in rows:
+        if r.get("run_id") and r.get("run_id") == str(row_dict.get("run_id", "")):
+            r.update({k: str(v) for k, v in row_dict.items()})
+            updated = True
+            break
+    if not updated:
+        rows.append({k: str(row_dict.get(k, "")) for k in headers})
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=headers)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in headers})
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def resolve_landing_url(
@@ -579,13 +667,13 @@ def main() -> None:
     parser.add_argument("--format", default="static", choices=["static", "video", "carousel", "catalog"])
     parser.add_argument("--sku-id", default="hero-product-a")
     parser.add_argument("--product-name", default="Hero Product A")
-    parser.add_argument("--daily-budget", "--daily-budget-inr", dest="daily_budget", type=int, default=50, help="Daily budget in brand currency (default: 50)")
+    parser.add_argument("--daily-budget", "--daily-budget-inr", dest="daily_budget", type=int, default=0, help="Daily budget in brand currency (REQUIRED — no silent default)")
     parser.add_argument("--media-path", default="outputs/example_campaign/design_1_standard.png")
     parser.add_argument("--video-media-path", default="outputs/example_campaign/reel_1_simple_motion.mp4")
     parser.add_argument("--static-media-path", default="outputs/example_campaign/design_1_standard.png")
-    parser.add_argument("--headline", default="Clean, Effective Daily Care Routine")
-    parser.add_argument("--primary-text", default="Ready to upgrade your daily routine? Switch to clean, clinical-grade formulas crafted for visible daily results.")
-    parser.add_argument("--description", default="Clean Formula — Dermatologically Tested & Everyday Safe")
+    parser.add_argument("--headline", default="", help="Ad headline (required for live push)")
+    parser.add_argument("--primary-text", default="", help="Primary ad text (required for live push)")
+    parser.add_argument("--description", default="", help="Link description")
     parser.add_argument("--landing-url", default="", help="Destination URL (defaults to SKU product_url or brand storefront URL)")
 
     # Tracking, WhatsApp CTWA & Zero-Price-Mention arguments
@@ -605,11 +693,13 @@ def main() -> None:
     parser.add_argument("--retargeting-days", type=int, default=30)
     parser.add_argument("--stage-only", action="store_true", help="Save blueprint and registry locally without calling Meta Graph API")
     parser.add_argument("--push-adset", action="store_true", help="Also create the PAUSED AdSet on Meta after creating the PAUSED Campaign")
+    parser.add_argument("--push-full-paused", action="store_true", help="Create full PAUSED Campaign -> AdSet -> Creative -> Ad flow on Meta")
+    parser.add_argument("--no-rollback", action="store_true", help="Keep orphaned campaign flagged instead of deleting it on downstream error")
+    parser.add_argument("--run-id", default="", help="Unique idempotency run ID embedded in campaign name")
     parser.add_argument("--ignore-pricing-bugs", action="store_true")
 
-    # Compliance waiver controls
-    parser.add_argument("--allow-compliance-waiver", action="store_true", help="Explicitly waive deterministic compliance errors with --waiver-reason")
-    parser.add_argument("--waiver-reason", default="", help="Logged reason when --allow-compliance-waiver is set")
+    # Human-signed compliance waiver ID (AI cannot self-waive) (#6)
+    parser.add_argument("--waiver-approval-id", default="", help="Human-approved record ID in ops/approvals.csv for needs_evidence claims")
 
     # Carousel arguments
     parser.add_argument("--carousel-media", default="")
@@ -639,8 +729,22 @@ def main() -> None:
     products_data = load_json_if_exists("brand/products.json")
     graph_base = meta_graph_url(env)
 
-    # Gate 1: Target Countries (never silently default to US)
+    # Gate 1: Target Countries & Daily Budget (zero silent defaults) (#4, #8)
     countries_list = resolve_target_countries(args.countries, brand_tokens, env)
+    if args.daily_budget <= 0:
+        raise ValueError("--daily-budget is required and must be > 0 (no silent budget default).")
+    budget_cap = resolve_budget_cap()
+    if budget_cap is not None and args.daily_budget > budget_cap:
+        raise ValueError(
+            f"Daily budget {args.daily_budget} exceeds max_daily_spend cap ({budget_cap}) in ops/red_flag_rules.json."
+        )
+
+    if not args.headline or not args.primary_text:
+        if not args.stage_only:
+            raise ValueError("--headline and --primary-text are required for live Meta campaign creation (no risky default ad copy).")
+        args.headline = args.headline or "Everyday Care Routine"
+        args.primary_text = args.primary_text or "Thoughtfully formulated daily essentials crafted for consistent routines."
+        args.description = args.description or "Simple, transparent everyday care"
 
     # Gate 2: Resolve Landing URL
     landing_url = resolve_landing_url(args.landing_url, args.sku_id, products_data, brand_tokens)
@@ -672,13 +776,13 @@ def main() -> None:
     if args.no_price_mention:
         validate_no_price_mention(texts_to_check)
 
-    # Gate 5: Deterministic Ad Copy Compliance Check (#6)
-    combined_copy = "\n".join(v for v in texts_to_check.values() if v)
+    # Gate 5: Deterministic Ad Copy Compliance Check (human-signed waiver required for needs_evidence) (#6)
+    combined_copy = [v for v in texts_to_check.values() if v]
     compliance_report = assert_copy_compliant(
         combined_copy,
         context=f"Meta Ads ({args.type})",
-        allow_waiver=args.allow_compliance_waiver,
-        waiver_reason=args.waiver_reason,
+        sku_id=args.sku_id,
+        waiver_approval_id=args.waiver_approval_id,
     )
 
     spec = CAMPAIGN_TYPE_MAP[args.type]
@@ -738,8 +842,20 @@ def main() -> None:
             product_set_id = f"<STAGED_PRODUCT_SET:{set_name}>"
 
     os.makedirs("outputs", exist_ok=True)
-    campaign_name = f"{prefix}_{args.type}_{ad_format.upper()}_{args.product_name.replace(' ', '_')}_{now_utc.strftime('%Y%m%d')}"
+    run_id = (args.run_id or f"R{now_utc.strftime('%Y%m%d%H%M%S')}").strip()
+    campaign_name = f"{prefix}_{args.type}_{ad_format.upper()}_{args.product_name.replace(' ', '_')}_{run_id}"
     budget_minor = args.daily_budget * 100
+
+    # Resolve regions & interests via Meta Search API on live push instead of silently dropping (#8)
+    resolved_region_keys = args.region_keys
+    if not args.stage_only and has_live_creds and args.regions and not resolved_region_keys:
+        r_names = [r.strip() for r in args.regions.split(",") if r.strip()]
+        resolved_region_keys = ",".join(resolve_regions_via_meta(r_names, countries_list, token, graph_base))
+
+    resolved_interest_ids = args.interest_ids
+    if not args.stage_only and has_live_creds and args.interests and not resolved_interest_ids:
+        i_names = [i.strip() for i in args.interests.split(",") if i.strip()]
+        resolved_interest_ids = ",".join(resolve_interests_via_meta(i_names, token, graph_base))
 
     # Build clean Meta targeting spec + resolution notes (#8)
     targeting_spec, targeting_resolution_notes, geo_label = build_clean_targeting_spec(
@@ -750,9 +866,9 @@ def main() -> None:
         placements_key=args.placements,
         strict_audience=args.strict_audience,
         regions_text=args.regions,
-        region_keys=args.region_keys,
+        region_keys=resolved_region_keys,
         interests_text=args.interests,
-        interest_ids=args.interest_ids,
+        interest_ids=resolved_interest_ids,
         exclude_purchasers_180d=args.exclude_purchasers_180d,
         excluded_audience_ids=args.excluded_audience_ids,
         pixel_id=pixel_id,
@@ -831,80 +947,174 @@ def main() -> None:
     if use_catalog:
         campaign_payload["promoted_object"] = {"product_catalog_id": catalog_id}
 
-    # Step 7: Call Meta Graph API BEFORE writing registry CSV so real IDs are persisted (#4, #11, #14)
+    # Step 7: Immediate per-object ID persistence + rollback on failure (#4, #11, New #B)
+    bp_path = f"outputs/meta_{args.type.lower()}_{ad_format.lower()}_{args.sku_id}_blueprint.json"
     meta_campaign_id = "STAGED_ONLY"
-    meta_adset_id: Optional[str] = None
+    meta_adset_id = ""
+    meta_creative_id = ""
+    meta_ad_id = ""
     registry_status = "PAUSED_BLUEPRINT"
+    error_note = ""
     api_execution: Dict[str, Any] = {
+        "run_id": run_id,
         "graph_api_base": graph_base,
         "objects_created_on_meta": [],
         "objects_staged_locally_in_blueprint": ["campaign_payload", "adset_payload", "creative_payload"],
-        "note": "Ad creatives & media hashes remain staged in blueprint.json until explicitly uploaded.",
     }
+
+    def _sync_registry(status_val: str, err: str = "") -> None:
+        upsert_campaign_registry_row(
+            {
+                "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "run_id": run_id,
+                "type": args.type,
+                "format": ad_format.upper(),
+                "campaign_name": campaign_name,
+                "objective": spec["objective"],
+                "optimization_goal": spec["optimization_goal"],
+                "daily_budget": args.daily_budget,
+                "media_summary": media_summary,
+                "status": status_val,
+                "meta_campaign_id": meta_campaign_id,
+                "meta_adset_id": meta_adset_id,
+                "meta_creative_id": meta_creative_id,
+                "meta_ad_id": meta_ad_id,
+                "error": err,
+                "blueprint_file": bp_path,
+            }
+        )
 
     if args.stage_only:
         meta_campaign_id = "STAGED_ONLY"
+        _sync_registry("PAUSED_BLUEPRINT")
         print("[INFO] --stage-only set: saved PAUSED API blueprint locally (zero Meta API calls made).")
     elif has_live_creds:
-        print(f"[API] Creating PAUSED Campaign '{campaign_name}' on Meta Ad Account {ad_account_id} ({graph_base})...")
-        req_data = {
-            "name": campaign_name,
-            "objective": spec["objective"],
-            "status": "PAUSED",
-            "special_ad_categories": "[]",
-            "is_adset_budget_sharing_enabled": "false",
-            "access_token": token,
-        }
-        if use_catalog and not catalog_id.startswith("<"):
-            req_data["promoted_object"] = json.dumps({"product_catalog_id": catalog_id})
-        r_camp_resp = request_with_retry("POST", f"{graph_base}/{ad_account_id}/campaigns", data=req_data, timeout=25)
-        r_camp = r_camp_resp.json()
-        if not r_camp.get("id"):
-            raise RuntimeError(f"Meta Campaign creation failed (nothing marked READY): {r_camp}")
-        meta_campaign_id = str(r_camp["id"])
-        registry_status = "PAUSED_CAMPAIGN_CREATED"
-        api_execution["meta_campaign_id"] = meta_campaign_id
-        api_execution["objects_created_on_meta"].append("Campaign (PAUSED)")
-        api_execution["objects_staged_locally_in_blueprint"] = ["adset_payload", "creative_payload"]
-        print(f"[API] Created PAUSED Meta Campaign ID -> {meta_campaign_id}")
+        try:
+            # Idempotency check: look for existing campaign with this run_id before creating (#New B)
+            existing_camps = request_with_retry(
+                "GET",
+                f"{graph_base}/{ad_account_id}/campaigns",
+                params={"fields": "id,name", "filtering": json.dumps([{"field": "name", "operator": "EQUAL", "value": campaign_name}]), "access_token": token},
+                timeout=20,
+            ).json().get("data", [])
+            if existing_camps:
+                meta_campaign_id = str(existing_camps[0]["id"])
+                print(f"[IDEMPOTENCY] Found existing Campaign for run_id={run_id} -> {meta_campaign_id}")
+            else:
+                req_data = {
+                    "name": campaign_name,
+                    "objective": spec["objective"],
+                    "status": "PAUSED",
+                    "special_ad_categories": "[]",
+                    "is_adset_budget_sharing_enabled": "false",
+                    "access_token": token,
+                }
+                if use_catalog and not catalog_id.startswith("<"):
+                    req_data["promoted_object"] = json.dumps({"product_catalog_id": catalog_id})
+                r_camp = request_with_retry("POST", f"{graph_base}/{ad_account_id}/campaigns", data=req_data, timeout=25).json()
+                if not r_camp.get("id"):
+                    raise RuntimeError(f"Meta Campaign creation failed: {r_camp}")
+                meta_campaign_id = str(r_camp["id"])
 
-        if args.push_adset:
-            if "<" in json.dumps(adset_payload.get("promoted_object", {})):
-                raise RuntimeError(
-                    f"Cannot --push-adset because promoted_object contains unresolved placeholder IDs: {adset_payload.get('promoted_object')}"
-                )
-            adset_req = {
-                "name": adset_payload["name"],
-                "campaign_id": meta_campaign_id,
-                "daily_budget": str(adset_payload["daily_budget"]),
-                "destination_type": adset_payload["destination_type"],
-                "billing_event": adset_payload["billing_event"],
-                "optimization_goal": adset_payload["optimization_goal"],
-                "targeting": json.dumps(adset_payload["targeting"]),
-                "status": "PAUSED",
-                "access_token": token,
-            }
-            if "promoted_object" in adset_payload:
-                adset_req["promoted_object"] = json.dumps(adset_payload["promoted_object"])
-            r_adset_resp = request_with_retry("POST", f"{graph_base}/{ad_account_id}/adsets", data=adset_req, timeout=25)
-            r_adset = r_adset_resp.json()
-            if not r_adset.get("id"):
-                raise RuntimeError(
-                    f"Campaign {meta_campaign_id} was created (PAUSED), but AdSet creation failed: {r_adset}"
-                )
-            meta_adset_id = str(r_adset["id"])
-            registry_status = "PAUSED_CAMPAIGN_AND_ADSET_CREATED"
-            api_execution["meta_adset_id"] = meta_adset_id
-            api_execution["objects_created_on_meta"].append("AdSet (PAUSED)")
-            api_execution["objects_staged_locally_in_blueprint"] = ["creative_payload"]
-            print(f"[API] Created PAUSED Meta AdSet ID -> {meta_adset_id}")
-        else:
-            print("[INFO] Campaign shell created (PAUSED). AdSet & Creative payloads are staged in blueprint.json (pass --push-adset to also push AdSet).")
+            registry_status = "PAUSED_CAMPAIGN_CREATED"
+            api_execution["meta_campaign_id"] = meta_campaign_id
+            api_execution["objects_created_on_meta"].append("Campaign (PAUSED)")
+            _sync_registry(registry_status)  # Persist Campaign ID immediately! (#11)
+            print(f"[API] Saved PAUSED Meta Campaign ID -> {meta_campaign_id}")
+
+            if args.push_adset or args.push_full_paused:
+                if "<" in json.dumps(adset_payload.get("promoted_object", {})):
+                    raise RuntimeError(f"Unresolved placeholder IDs in promoted_object: {adset_payload.get('promoted_object')}")
+                adset_req = {
+                    "name": adset_payload["name"],
+                    "campaign_id": meta_campaign_id,
+                    "daily_budget": str(adset_payload["daily_budget"]),
+                    "destination_type": adset_payload["destination_type"],
+                    "billing_event": adset_payload["billing_event"],
+                    "optimization_goal": adset_payload["optimization_goal"],
+                    "targeting": json.dumps(adset_payload["targeting"]),
+                    "status": "PAUSED",
+                    "access_token": token,
+                }
+                if "promoted_object" in adset_payload:
+                    adset_req["promoted_object"] = json.dumps(adset_payload["promoted_object"])
+                r_adset = request_with_retry("POST", f"{graph_base}/{ad_account_id}/adsets", data=adset_req, timeout=25).json()
+                if not r_adset.get("id"):
+                    raise RuntimeError(f"Meta AdSet creation failed: {r_adset}")
+                meta_adset_id = str(r_adset["id"])
+                registry_status = "PAUSED_CAMPAIGN_AND_ADSET_CREATED"
+                api_execution["meta_adset_id"] = meta_adset_id
+                api_execution["objects_created_on_meta"].append("AdSet (PAUSED)")
+                _sync_registry(registry_status)
+
+            if args.push_full_paused and ad_format == "static":
+                if not os.path.exists(args.media_path):
+                    raise FileNotFoundError(f"Media file not found for --push-full-paused: {args.media_path}")
+                img_res = upload_file_bytes(
+                    f"{graph_base}/{ad_account_id}/adimages",
+                    args.media_path,
+                    field_name="filename",
+                    mime_type="image/png",
+                    data={"access_token": token},
+                    timeout=60,
+                ).json()
+                img_hash = next(iter((img_res.get("images") or {}).values()), {}).get("hash", "")
+                if not img_hash:
+                    raise RuntimeError(f"Meta adimages upload failed: {img_res}")
+                story_spec = json.loads(json.dumps(creative_payload["object_story_spec"]))
+                story_spec["link_data"]["image_hash"] = img_hash
+                cr_res = request_with_retry(
+                    "POST",
+                    f"{graph_base}/{ad_account_id}/adcreatives",
+                    data={"name": f"{campaign_name}_Creative", "object_story_spec": json.dumps(story_spec), "access_token": token},
+                    timeout=25,
+                ).json()
+                if not cr_res.get("id"):
+                    raise RuntimeError(f"Meta AdCreative creation failed: {cr_res}")
+                meta_creative_id = str(cr_res["id"])
+                api_execution["meta_creative_id"] = meta_creative_id
+                _sync_registry("PAUSED_CREATIVE_CREATED")
+
+                ad_res = request_with_retry(
+                    "POST",
+                    f"{graph_base}/{ad_account_id}/ads",
+                    data={
+                        "name": f"{campaign_name}_Ad",
+                        "adset_id": meta_adset_id,
+                        "creative": json.dumps({"creative_id": meta_creative_id}),
+                        "status": "PAUSED",
+                        "access_token": token,
+                    },
+                    timeout=25,
+                ).json()
+                if not ad_res.get("id"):
+                    raise RuntimeError(f"Meta Ad creation failed: {ad_res}")
+                meta_ad_id = str(ad_res["id"])
+                registry_status = "PAUSED_FULL_STACK_CREATED"
+                api_execution["meta_ad_id"] = meta_ad_id
+                api_execution["objects_created_on_meta"].extend(["AdCreative", "Ad (PAUSED)"])
+                _sync_registry(registry_status)
+        except Exception as exc:
+            error_note = str(exc)
+            if meta_campaign_id and meta_campaign_id not in {"STAGED_ONLY", "PENDING_TOKEN"}:
+                if not args.no_rollback:
+                    try:
+                        request_with_retry("DELETE", f"{graph_base}/{meta_campaign_id}", params={"access_token": token}, timeout=20)
+                        _sync_registry("FAILED_ROLLED_BACK", error_note)
+                    except Exception:
+                        _sync_registry("FAILED_ORPHANED_NEEDS_CLEANUP", error_note)
+                else:
+                    _sync_registry("FAILED_ORPHANED_NEEDS_CLEANUP", error_note)
+            else:
+                _sync_registry("FAILED", error_note)
+            raise
     else:
         meta_campaign_id = "PENDING_TOKEN"
-        print("[INFO] META_ACCESS_TOKEN / META_AD_ACCOUNT_ID not configured in .env — saved PAUSED blueprint locally (status=PENDING_TOKEN).")
+        _sync_registry("PAUSED_BLUEPRINT")
+        print("[INFO] META_ACCESS_TOKEN / META_AD_ACCOUNT_ID not configured in .env — saved PAUSED blueprint locally.")
 
     blueprint: Dict[str, Any] = {
+        "run_id": run_id,
         "campaign_type": args.type,
         "campaign_type_label": spec["label"],
         "ad_format": ad_format.upper(),
@@ -927,47 +1137,9 @@ def main() -> None:
         "creative_payload": creative_payload,
     }
 
-    bp_path = f"outputs/meta_{args.type.lower()}_{ad_format.lower()}_{args.sku_id}_blueprint.json"
     with open(bp_path, "w", encoding="utf-8") as f:
         json.dump(blueprint, f, indent=2, ensure_ascii=False)
     print(f"[OK] Saved Meta {args.type} ({ad_format.upper()}) Campaign API Blueprint -> {bp_path}")
-
-    csv_exists = os.path.exists(CAMPAIGNS_CSV)
-    with open(CAMPAIGNS_CSV, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if not csv_exists:
-            w.writerow(
-                [
-                    "created_at",
-                    "type",
-                    "format",
-                    "campaign_name",
-                    "objective",
-                    "optimization_goal",
-                    "daily_budget",
-                    "media_summary",
-                    "status",
-                    "meta_campaign_id",
-                    "meta_adset_id",
-                    "blueprint_file",
-                ]
-            )
-        w.writerow(
-            [
-                now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                args.type,
-                ad_format.upper(),
-                campaign_name,
-                spec["objective"],
-                spec["optimization_goal"],
-                args.daily_budget,
-                media_summary,
-                registry_status,
-                meta_campaign_id,
-                meta_adset_id or "",
-                bp_path,
-            ]
-        )
 
 
 if __name__ == "__main__":

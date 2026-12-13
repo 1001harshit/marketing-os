@@ -39,9 +39,9 @@ def make_mobile_preview(src: Path, out: Path, handle: str = "") -> None:
     tokens = _load_brand_tokens()
     handle = handle or tokens.get("instagram_handle") or "@your_brand"
     colors = tokens.get("colors", {})
-    accent = colors.get("brand_accent_gold", "#D4AF37")
-    dark = colors.get("seal_black", "#12100E")
-    warm = colors.get("secondary_packaging_warm", "#D8C3A5")
+    accent = colors.get("brand_accent_gold", "#D9A441")
+    dark = colors.get("logo_seal_dark") or colors.get("seal_black", "#14171A")
+    warm = colors.get("secondary_packaging_warm", "#E8DFD1")
 
     im = Image.open(src).convert("RGB")
     target_w = 375
@@ -84,9 +84,9 @@ def make_v1_v2_diff(v1_path: Path, v2_path: Path, out: Path, note: str = "") -> 
     tokens = _load_brand_tokens()
     brand_name = tokens.get("brand_name") or "Brand Studio"
     colors = tokens.get("colors", {})
-    primary = colors.get("primary_dark", "#1A3C34")
-    accent = colors.get("brand_accent_gold", "#D4AF37")
-    dark = colors.get("seal_black", "#12100E")
+    primary = colors.get("primary_dark", "#1E242B")
+    accent = colors.get("brand_accent_gold", "#D9A441")
+    dark = colors.get("logo_seal_dark") or colors.get("seal_black", "#14171A")
 
     i1 = Image.open(v1_path).convert("RGB")
     i2 = Image.open(v2_path).convert("RGB")

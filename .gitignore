@@ -20,5 +20,6 @@ brand/inputs/whatsapp/*customer*.csv
 outputs/whatsapp_repurchase_queue.csv
 outputs/whatsapp_sent_log.csv
 outputs/whatsapp_mock_log.csv
+outputs/whatsapp_skipped_rows.csv
 outputs/whatsapp_queue_preview.html
 outputs/whatsapp_plan_report.md

@@ -24,7 +24,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from http_client import request_with_retry, shopify_api_version, shopify_paginate  # noqa: E402
+from http_client import request_with_retry, shopify_api_version, shopify_paginate, upload_file_bytes  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
 
 def load_env(path: str = ".env") -> Dict[str, str]:
@@ -190,7 +191,8 @@ def fetch_all_checkouts_and_orders_non_pii(domain: str, token: str) -> Tuple[Lis
         oid = str(r.get("order_id") or "")
         ts = float(r.get("total_sales") or r.get("net_sales") or 0)
         if oid and oid not in existing_ids and ts > 0:
-            orders.append({"id": oid, "total_price": ts, "subtotal_price": ts, "financial_status": "paid", "cancelled_at": None, "shipping_lines": [], "line_items": []})
+            # Never fabricate financial_status="paid" on ShopifyQL aggregates (grant read_all_orders for >60d REST details)
+            orders.append({"id": oid, "total_price": ts, "subtotal_price": ts, "financial_status": "shopifyql_unverified", "cancelled_at": None, "shipping_lines": [], "line_items": []})
             existing_ids.add(oid)
 
     try:
@@ -445,11 +447,11 @@ def action_audit_store(domain: str, token: str, scopes: List[str]) -> None:
                 ga_hits = sorted(set(_re.findall(r"(?:G|GTM|AW)-[A-Z0-9]+", liq)))
                 lines.append(f"- **Active Theme (`{main_theme.get('name')}`):** `fbq` manual calls=`{len(fbq_hits)}` | Google tags=`{ga_hits}`")
 
-    os.makedirs("outputs", exist_ok=True)
-    out_path = "outputs/shopify_store_audit.md"
+    out_path = str(studio_paths.SHOPIFY_AUDIT_MD)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"[OK] Saved Shopify diagnostic audit -> {out_path}")
+    print(f"[OK] Saved Shopify diagnostic audit -> {out_path} (Note: grant 'read_all_orders' scope for >60d REST order history)")
 
 
 def action_upload_file(domain: str, token: str, file_path: str, dry_run: bool = False) -> str:
@@ -488,8 +490,7 @@ def action_upload_file(domain: str, token: str, file_path: str, dry_run: bool = 
         return target["resourceUrl"]
 
     form_data = {p["name"]: p["value"] for p in target.get("parameters", [])}
-    with open(file_path, "rb") as f:
-        up = request_with_retry("POST", target["url"], data=form_data, files={"file": (fname, f, mime)}, timeout=60)
+    up = upload_file_bytes(target["url"], file_path, field_name="file", mime_type=mime, data=form_data, timeout=60)
     if up.status_code >= 400:
         raise RuntimeError(f"Staged binary upload failed ({up.status_code}): {up.text[:200]}")
 
@@ -672,7 +673,7 @@ def action_sync_products(domain: str, token: str) -> None:
             if h not in wa_rules:
                 days = 90 if "500 ml" in p["title"].lower() else 45
                 wa_rules[h] = {
-                    "enabled": True,
+                    "enabled": False,
                     "product_name": p["title"],
                     "product_type": p["product_type"],
                     "repurchase_days": days,

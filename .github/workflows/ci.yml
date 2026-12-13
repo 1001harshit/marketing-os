@@ -1,0 +1,26 @@
+name: Marketing OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  safety-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: pip install --no-cache-dir Pillow==11.1.0 requests==2.32.3 numpy==2.2.3 pytest==8.3.5
+      - name: Compile check
+        run: python -m py_compile scripts/*.py scripts/tests/*.py engines/common/*.py engines/assets/*.py engines/image/*.py
+      - name: Run pytest (money, safety, sanitization)
+        run: pytest -v scripts/tests/
+      - name: Run Studio Ops & HQ verification
+        run: |
+          python scripts/build_hq.py
+          python scripts/tests/test_ops.py

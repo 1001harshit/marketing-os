@@ -1,0 +1,13 @@
+{
+  "_note": "Track commercial audio rights for every music/voice track used in Reels or Paid Ads (#17). Never publish paid ads with unlicensed audio.",
+  "tracks": [
+    {
+      "filename": "example_licensed_ambient.mp3",
+      "source": "Royalty-Free Commercial Library (replace with actual vendor)",
+      "license_type": "commercial_paid_ads_cleared",
+      "license_id": "REPLACE_WITH_LICENSE_ID",
+      "expires_at": "perpetual",
+      "paid_ads_allowed": true
+    }
+  ]
+}

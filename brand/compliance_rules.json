@@ -1,29 +1,108 @@
 {
-  "version": "1.0",
-  "note": "Deterministic compliance & placeholder rules enforced in code by scripts/compliance_check.py before staging or sending ads, social posts, or WhatsApp messages. Customize banned_phrases and forbidden_regexes for your industry and region (FTC, ASA, ASCI, EU, FDA).",
+  "version": "2.0",
+  "note": "Category-aware deterministic compliance & placeholder rules enforced by scripts/compliance_check.py. Waivers require a human-signed Approved record in ops/approvals.csv.",
+  "default_category": "skincare_haircare",
+  "categories": {
+    "skincare_haircare": {
+      "allowed_examples": [
+        "Supports healthy-looking hair and scalp hydration",
+        "Gentle daily cleanser formulated without sulphates or parabens",
+        "Enhances natural glow and helps reduce appearance of dullness"
+      ],
+      "needs_evidence": [
+        {
+          "id": "CLINICAL_GRADE_CLAIM",
+          "pattern": "\\b(?:clinical[-\\s]*grade|clinically\\s+(?:proven|tested|validated)|medical[-\\s]*grade|dermatologist\\s+recommended)\\b",
+          "reason": "Requires documented clinical study / testing certificate before use in ads.",
+          "safer_alternative": "Thoughtfully formulated for daily care"
+        },
+        {
+          "id": "DERM_TESTED_CLAIM",
+          "pattern": "\\bdermatologically\\s+tested\\b|\\bhypoallergenic\\b",
+          "reason": "Requires documented patch-test / lab report on file for this SKU.",
+          "safer_alternative": "Gentle everyday formula"
+        },
+        {
+          "id": "PERCENT_EFFICACY_CLAIM",
+          "pattern": "\\b\\d{2,3}%\\s+(?:less|more|reduction|increase|faster|stronger)\\b",
+          "reason": "Quantified efficacy claim requires cited consumer/clinical test sample.",
+          "safer_alternative": "Noticeably softer feel with consistent use"
+        }
+      ]
+    },
+    "supplements_wellness": {
+      "allowed_examples": [
+        "Supports daily energy and wellness as part of a balanced diet"
+      ],
+      "needs_evidence": [
+        {
+          "id": "CLINICAL_GRADE_CLAIM",
+          "pattern": "\\b(?:clinical[-\\s]*grade|clinically\\s+(?:proven|tested)|doctor\\s+formulated|fda\\s+approved)\\b",
+          "reason": "Requires documented clinical/regulatory substantiation.",
+          "safer_alternative": "Crafted with transparent daily ingredients"
+        }
+      ]
+    },
+    "apparel_general": {
+      "allowed_examples": [
+        "Breathable everyday cotton blend built for repeat wear"
+      ],
+      "needs_evidence": [
+        {
+          "id": "SUSTAINABILITY_CLAIM",
+          "pattern": "\\b(?:100%\\s+carbon\\s+neutral|zero\\s+environmental\\s+impact|certified\\s+organic)\\b",
+          "reason": "Environmental/certification claims require documented certification.",
+          "safer_alternative": "Made with responsibly sourced materials"
+        }
+      ]
+    },
+    "saas_digital": {
+      "allowed_examples": [
+        "Helps teams organize workflows in one place"
+      ],
+      "needs_evidence": [
+        {
+          "id": "GUARANTEED_ROI_CLAIM",
+          "pattern": "\\b(?:guaranteed\\s+roi|10x\\s+your\\s+revenue\\s+guaranteed|zero\\s+downtime\\s+guaranteed)\\b",
+          "reason": "Guaranteed financial/SLA claims require contractual backing.",
+          "safer_alternative": "Built to streamline recurring workflows"
+        }
+      ]
+    }
+  },
   "forbidden_regexes": [
     {
       "id": "CURE_CLAIM",
       "pattern": "\\b(?:cures?|permanent(?:ly)?\\s+(?:cure|fix|regrow\\w*|stop|remov\\w*)|100%\\s+(?:cure|guaranteed?|hair\\s*fall\\s*stop|safe))\\b",
-      "reason": "Prohibited permanent-cure or 100% guarantee claim."
+      "reason": "Prohibited permanent-cure or 100% guarantee claim.",
+      "safer_alternative": "Supports healthier-looking results with regular use"
     },
     {
       "id": "CHEMICAL_FREE_CLAIM",
       "pattern": "\\b100%\\s*chemical[-\\s]*free\\b|\\bcompletely\\s+chemical[-\\s]*free\\b",
-      "reason": "Prohibited unscientific '100% chemical-free' claim (specify exact excluded ingredients instead)."
+      "reason": "Prohibited unscientific '100% chemical-free' claim (specify exact excluded ingredients instead).",
+      "safer_alternative": "Free from sulphates, parabens, silicones, and mineral oils"
     },
     {
       "id": "SKIN_WHITENING_CLAIM",
       "pattern": "\\bskin\\s+(?:whitening|bleaching|lightening|fairness)\\b|\\bmakes?\\s+skin\\s+fair(?:er)?\\b",
-      "reason": "Prohibited skin-whitening / fairness claim."
+      "reason": "Prohibited skin-whitening / fairness claim.",
+      "safer_alternative": "Enhances natural glow and supports even-looking tone"
     },
     {
       "id": "MIRACLE_OVERNIGHT_CLAIM",
       "pattern": "\\b(?:miracle\\s+cure|instant\\s+permanent|overnight\\s+cure|clinically\\s+proven\\s+to\\s+cure)\\b",
-      "reason": "Prohibited unsubstantiated miracle / overnight cure claim."
+      "reason": "Prohibited unsubstantiated miracle / overnight cure claim.",
+      "safer_alternative": "Designed for consistent daily care"
     }
   ],
-  "banned_phrases": [],
+  "banned_phrases": [
+    "cures baldness",
+    "permanent hair regrowth",
+    "100% chemical free",
+    "miracle cure",
+    "instant fairness"
+  ],
   "placeholder_domains": [
     "example-brand.com",
     "example.com",

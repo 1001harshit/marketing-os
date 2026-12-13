@@ -246,6 +246,57 @@ def collect_flags(rules: Dict[str, Any], root: Path = ROOT) -> List[Dict[str, st
                 }
             )
 
+        # 3-extra: 3x spend spike, CPA +50% spike, and PAUSED -> ACTIVE without approval (#12)
+        spend_mult = float(pm_cfg.get("spend_spike_multiplier", 3.0) or 3.0)
+        baseline_daily = float(ah.get("trailing_7d_avg_daily_spend") or 0)
+        if baseline_daily > 0 and est_daily >= baseline_daily * spend_mult:
+            findings.append(
+                {
+                    "category": "paid_media",
+                    "severity": "critical",
+                    "title": f"Spend spike alert: daily spend ({est_daily:.2f}) >= {spend_mult:.1f}x baseline ({baseline_daily:.2f})",
+                    "detail": "Abrupt daily paid spend jump detected vs trailing 7-day average.",
+                    "owning_pod": "execution-pod",
+                    "owner_hat": "CEO",
+                    "proposed_fix": "Inspect Meta Ads Manager budget/bid changes immediately.",
+                }
+            )
+
+        cpa_mult = float(pm_cfg.get("cpa_spike_multiplier", 1.5) or 1.5)
+        cur_cpa = float(ah.get("cac_cpa") or 0)
+        ref_cpa = float(ah.get("target_cpa") or ah.get("trailing_cpa") or 0)
+        if cur_cpa > 0 and ref_cpa > 0 and cur_cpa >= ref_cpa * cpa_mult:
+            findings.append(
+                {
+                    "category": "paid_media",
+                    "severity": "high",
+                    "title": f"Cost per purchase spike: CPA ({cur_cpa:.2f}) is >= +50% above target ({ref_cpa:.2f})",
+                    "detail": f"Current CPA {cur_cpa:.2f} exceeds {cpa_mult:.2f}x reference CPA {ref_cpa:.2f}.",
+                    "owning_pod": "execution-pod",
+                    "owner_hat": "Strategist",
+                    "proposed_fix": "Audit adset targeting, landing page drop-off, and creative CTR.",
+                }
+            )
+
+        if pm_cfg.get("flag_unapproved_active_campaigns", True):
+            active_ids = [str(x) for x in (ah.get("active_campaign_ids") or []) if x]
+            if active_ids:
+                appr_path = root / "ops" / "approvals.csv"
+                appr_blob = appr_path.read_text(encoding="utf-8", errors="ignore") if appr_path.exists() else ""
+                unapproved = [cid for cid in active_ids if cid not in appr_blob]
+                if unapproved:
+                    findings.append(
+                        {
+                            "category": "paid_media",
+                            "severity": "critical",
+                            "title": f"Unapproved ACTIVE Meta campaign(s) detected: {', '.join(unapproved[:5])}",
+                            "detail": "Campaign(s) are ACTIVE on Meta without a matching approval record in ops/approvals.csv.",
+                            "owning_pod": "execution-pod",
+                            "owner_hat": "CEO",
+                            "proposed_fix": "Pause unapproved campaigns in Meta Ads Manager or log explicit human approval.",
+                        }
+                    )
+
     # 4. Studio Ops: stale pending approvals
     max_wait_h = float(th.get("studio_ops", {}).get("approval_waiting_max_hours", 48))
     now = dt.datetime.now(dt.timezone.utc)

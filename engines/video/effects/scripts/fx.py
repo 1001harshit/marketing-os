@@ -56,6 +56,21 @@ ALIASES = {'the-noise': 'noise', 'the-lineup': 'lineup', 'bill': 'the-bill', 'to
            'tape': 'tape-label', 'select': 'select-resize', 'resize': 'select-resize', 'trim': 'wave-trim', 'strike': 'huge-strike', 'crayon': 'crayon-write', 'deal': 'fan-build', 'imessage': 'messages', 'texts': 'messages', 'notifications': 'messages', 'grid': 'place-in-grid', 'profile-grid': 'place-in-grid'}
 LOOK_NAMES = {'glitter-spotlight': ('spotlight', 'sparkle'), 'glitter': ('spotlight', 'sparkle')}  # a named look of another effect
 CARD_FX = ('fan-build', 'noise', 'orbit', 'carousel-spin', 'place-in-grid', 'check-pills', 'profile-wall', 'phone-fan', 'broll-split', 'timeline')
+FAKE_UI_EFFECTS = {'comment-box', 'messages', 'tap', 'profile-wall', 'apple-toggles'}
+
+
+def validate_plan_for_ad_mode(plan):
+    """Block simulated/fake OS or social UI effects in paid ad packs (#17)."""
+    blocked = []
+    for d in plan:
+        fx_name = ALIASES.get(str(d.get('fx', '')).lower().lstrip('/'), str(d.get('fx', '')).lower().lstrip('/'))
+        if fx_name in FAKE_UI_EFFECTS:
+            blocked.append(fx_name)
+    if blocked:
+        raise ValueError(
+            f"Blocked fake-UI effect(s) {sorted(set(blocked))} in --ad-mode (FTC/ASCI deceptive-UI rule). "
+            "Use authentic product/typography effects for paid ads."
+        )
 
 
 def effect(name, desc):
@@ -1206,10 +1221,10 @@ def rich(parts, size, kind, base, accent, accent_kind=None, shadow=0):
 @effect('headline-wall', 'a wall of your own reel headlines piles up behind your head, then your total views pop in front')
 def fx_headline_wall(c, e):
     W, H = c.W, c.H; u = W / 1080; al = fade(c, e)
-    items = [x.split('::') for x in e.o.get('text', '3 mistakes ruining your daily routine::197K views|Why lightweight formulas absorb better::124K views|'
-                                         'Morning vs evening routine breakdown::83K views|Ingredient transparency test::50K views|'
-                                         'Customer 30-day routine journal::40K views|How to layer actives safely::38K views|'
-                                         'Behind the scenes in our lab::140K views').split('|')]
+    items = [x.split('::') for x in e.o.get('text', '3 mistakes ruining your daily routine::Tip 1|Why lightweight formulas absorb better::Tip 2|'
+                                         'Morning vs evening routine breakdown::Tip 3|Ingredient transparency test::Tip 4|'
+                                         'Customer 30-day routine journal::Tip 5|How to layer actives safely::Tip 6|'
+                                         'Behind the scenes in our studio::Tip 7').split('|')]
     looks = [((255, 255, 255), (20, 20, 22)), ((22, 20, 24), (255, 255, 255)), ((246, 238, 226), (30, 24, 20)), ((255, 214, 10), (20, 20, 22))]
     def hcard(i):
         title, meta = (items[i % len(items)] + [''])[:2]; bg, fg = looks[i % len(looks)]
@@ -1238,7 +1253,7 @@ def fx_headline_wall(c, e):
         place(c, cards[i], x * W, y * H, 0.55 + 0.45 * kk, r, al * clamp((c.lt - t0) / 0.06), behind=True)
     t1 = N * gap + 0.1
     if c.lt > t1:
-        tot = e.o.get('total', '672K'); lab = e.o.get('label', 'views from 7 reels')
+        tot = e.o.get('total', '7 STEPS'); lab = e.o.get('label', 'in one daily routine')
         a = text_img(tot, 96 * u, 'anton', (255, 255, 255)); b = text_img(lab, 34 * u, 'uib', (255, 255, 255))
         pw = int(a.width + b.width + 30 * u); ph = int(max(a.height, b.height) + 10 * u)
         pill = rrect(pw, ph, ph * 0.28, (217, 119, 87, 245)); pill.alpha_composite(a, (int(8 * u), (ph - a.height) // 2)); pill.alpha_composite(b, (int(a.width + 8 * u), (ph - b.height) // 2))
@@ -1356,8 +1371,8 @@ def glass_widgets_v2(c, e):
     d.text((24 * u, 30 * u), 'artifact · views.html', font=font('mono', 15 * u), fill=white + (220,), anchor='lm')
     inn = rrect(aw - 36 * u, ah - 74 * u, 20 * u, (250, 248, 244, 255)); di = ImageDraw.Draw(inn); iw, ih = inn.size
     for j in range(3): di.ellipse([14 * u + j * 16 * u, 14 * u, 24 * u + j * 16 * u, 24 * u], fill=((255, 95, 87), (255, 189, 46), (40, 200, 64))[j] + (255,))
-    di.text((16 * u, 40 * u), 'Top reels', font=font('uib', 26 * u), fill=(24, 22, 26, 255))
-    di.text((16 * u, 72 * u), '197K', font=font('anton', 44 * u), fill=(200, 85, 61, 255))
+    di.text((16 * u, 40 * u), e.o.get('chart_title', 'Routine steps'), font=font('uib', 26 * u), fill=(24, 22, 26, 255))
+    di.text((16 * u, 72 * u), e.o.get('chart_stat', 'DAILY'), font=font('anton', 44 * u), fill=(200, 85, 61, 255))
     vals = [197, 140, 124, 83, 50, 40, 38]; gx0, gx1, gy1 = 16 * u, iw - 16 * u, ih - 18 * u; bwid = (gx1 - gx0) / 7 * 0.66
     for j, v in enumerate(vals):
         q = ease_out((c.lt - 0.35 - 0.05 * j) / 0.4); hh = (ih * 0.42) * v / 197 * q; x0 = gx0 + (gx1 - gx0) * j / 7
@@ -1522,7 +1537,7 @@ def fx_comment_box(c, e):
 
 # ---------- pack 3: showcase effects (added 23 Oct 2026) ----------
 def num_parts(s):
-    """'197K' -> (197.0, 'K', 0 decimals); '59%' -> (59.0, '%', 0); '4.8' -> (4.8, '', 1)."""
+    """'12K' -> (12.0, 'K', 0 decimals); '59%' -> (59.0, '%', 0); '4.8' -> (4.8, '', 1)."""
     s = str(s).strip(); i = len(s)
     while i and not (s[i - 1].isdigit()): i -= 1
     n = s[:i].replace(',', '') or '0'
@@ -1859,7 +1874,7 @@ def glass_bento(c, e):
     lay = Image.new('RGBA', (pw, ph), (0, 0, 0, 0)); d = ImageDraw.Draw(lay); pad = pw * 0.05
     g = ease_inout((c.lt - 0.2) / max(0.3, e.d * 0.75))
     d.text((pad, pad * 0.8), e.o.get('text', 'VIEWS').upper(), font=font('mono', pw * 0.026), fill=(255, 255, 255, 180))
-    a, _, _ = num_parts(e.o.get('from', '0')); b, suf, dp = num_parts(e.o.get('to', '197K')); s = f'{a + (b - a) * g:.{dp}f}{suf}'
+    a, _, _ = num_parts(e.o.get('from', '0')); b, suf, dp = num_parts(e.o.get('to', '100%')); s = f'{a + (b - a) * g:.{dp}f}{suf}'
     f = font('uib', pw * 0.085); d.text((pw - pad - f.getlength(s), pad * 0.45), s, font=f, fill=(255, 255, 255, 255))
     x0, x1, y0, y1 = pad, pw - pad, ph - pad * 0.8, ph * 0.3
     for j in range(1, 4): yy = y0 - (y0 - y1) * j / 3.3; d.line([(x0, yy), (x1, yy)], fill=(255, 255, 255, 34), width=max(1, W // 1000))
@@ -1881,7 +1896,7 @@ def glass_bento(c, e):
     def dr_donut(t, d, tw, th):
         p = ease_out((c.lt - 0.35) / 0.8) * pct
         dn = donut(tw * 0.86, p, peach, dl, f'{round(p * 100)}%'); t.alpha_composite(dn, (int((tw - dn.width) / 2), int((th - dn.height) / 2)))
-    kv, kl = (e.o.get('kpi', '672K::views · top 7 reels').split('::') + [''])[:2]
+    kv, kl = (e.o.get('kpi', 'STEP 1::daily routine').split('::') + [''])[:2]
     def dr_kpi(t, d, tw, th):
         b, suf, dp = num_parts(kv); v = b * ease_out((c.lt - 0.45) / 0.8)
         d.text((tw * 0.1, th * 0.18), f'{v:.{dp}f}{suf}', font=font('uib', th * 0.36), fill=(255, 255, 255, 255))
@@ -1933,7 +1948,7 @@ def liquid_glass(c, box, r=None, blur=None):
 
 
 def split_num(s):
-    """'197K' -> (197.0, 'K', 0 decimals); '82%' -> (82.0, '%', 0); '1.2M' -> (1.2, 'M', 1)."""
+    """'12K' -> (12.0, 'K', 0 decimals); '82%' -> (82.0, '%', 0); '1.2M' -> (1.2, 'M', 1)."""
     import re as _re
     m = _re.match(r'\s*([\d.,]+)\s*(.*)', str(s)); n = m.group(1).replace(',', '') if m else '0'
     return float(n), (m.group(2) if m else ''), (len(n.split('.')[1]) if '.' in n else 0)
@@ -1997,7 +2012,7 @@ def fx_over_the_shoulder_zoom(c, e):
     if k1 <= 0 and k2 <= 0: return
     me, m = c.img.copy(), c.m[..., None]
     a, b = (e.o.get('text') or 'Views · this reel|Top reels · total').split('|')[:2]
-    va, vb = (str(e.o.get('to') or '197K|672K')).split('|')[:2]
+    va, vb = (str(e.o.get('to') or '10|30')).split('|')[:2]
     glass_graph(c, c.W * 0.43, c.H * 0.255, k1, clamp((p - 0.45) / 0.17), a, va, 'line')
     glass_graph(c, c.W * 0.57, c.H * 0.255, k2, clamp((p - 0.86) / 0.14), b, vb, 'bars')
     c.img = c.img * (1 - m) + me * m   # your head stays in front of the cards
@@ -2320,6 +2335,7 @@ def main():
     ap.add_argument('--text'); ap.add_argument('--images'); ap.add_argument('--opt', action='append', default=[], help='key=value')
     ap.add_argument('--still', help='comma-separated seconds: save PNG check frames instead of a video')
     ap.add_argument('--width', type=int, default=1080, help='short side of the output (1080 default, 2160 for 4K)')
+    ap.add_argument('--ad-mode', action='store_true', help='Block simulated/fake-UI effects for paid ad packs (#17)')
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
     if a.list:
@@ -2343,6 +2359,8 @@ def main():
         d['fx'] = ALIASES.get(d['fx'].lower().lstrip('/'), d['fx'].lower().lstrip('/'))
         if d['fx'] in LOOK_NAMES: d['fx'], look = LOOK_NAMES[d['fx']]; d.setdefault('look', look)
         if d['fx'] not in EFFECTS: sys.exit(f"Unknown effect '{d['fx']}'. Run --list to see all {len(EFFECTS)}.")
+    if a.ad_mode:
+        validate_plan_for_ad_mode(plan)
     fr, fps, dur, sw, sh = probe(src)
     for d in plan: d['end'] = min(float(d['end']), dur)
     if sw <= sh: W = a.width; H = int(round(a.width * sh / sw / 2)) * 2

@@ -3,7 +3,7 @@
 > **STRICT ISOLATION (BLIND REVIEWER):** You MUST NEVER read creators' `thinking.md` or production notes. Inspect ONLY the final rendered PNGs, `video_keyframes_sheet.png`, `v1_vs_v2_diff.png`, `copy_package.md`, `brand/` rules, and `brand/memory/benchmarks.md`.
 
 ## 1. Mission
-Provide **independent, skeptical, unsparing** visual and copy quality assurance — inspecting actual rendered pixels at mobile-feed scale — so no off-brand, illegible, repetitive, AI-sounding, or non-compliant creative ever reaches Human Gate `G2` or live ads.
+Run **deterministic Pass A verification (`python scripts/creative_qa_gate.py`) FIRST**, followed by an **advisory skeptical customer-simulation review (Pass B/C)**. Pass B/C is explicitly **advisory only** — **Human Gate `G2`** is the sole binding quality sign-off (`#19`).
 
 ## 2. Allowed Read Inputs (Deliverables Only)
 - `ops/agents/creative/brand_critic/{journal.md, lessons.md}`

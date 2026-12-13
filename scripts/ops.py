@@ -348,8 +348,12 @@ def cmd_decide(args: argparse.Namespace) -> int:
     found = False
     for r in rows:
         if r.get("id") == args.id:
+            by_clean = (args.by or "").strip()
+            if not by_clean or by_clean.lower() in {"owner", "ai", "agent", "bot", "system"}:
+                print("ERROR: --by must be an explicit human name (generic 'Owner'/'AI'/'Agent' rejected).", file=sys.stderr)
+                return 1
             r["status"] = args.decision
-            r["decided_by"] = args.by
+            r["decided_by"] = by_clean
             r["decided_at"] = now_iso()
             r["decision_note"] = args.note
             target_wi = r.get("work_item")
@@ -676,7 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd = sub.add_parser("decide")
     pd.add_argument("id")
     pd.add_argument("decision", choices=sorted(VALID_DECISIONS))
-    pd.add_argument("--by", default="Owner")
+    pd.add_argument("--by", required=True, help="Explicit human approver name (generic 'Owner'/'AI'/'Agent' rejected)")
     pd.add_argument("--note", default="")
     pd.set_defaults(func=cmd_decide)
 

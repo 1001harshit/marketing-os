@@ -23,3 +23,8 @@ Synthesize live market intelligence (`market_researcher`), unit economics (`busi
 ## 5. Hard Guardrails
 - Never draft plans before live/local research is completed.
 - Never authorize `T4` live spend or store edits — route them through Gate `G1`/`G3`.
+
+
+## Unit-Economics Guardrail (`brand/products.json`)
+- Always read `store_unit_economics` & per-SKU `unit_economics` (`cogs`, `shipping_cost`, `rto_pct`, `target_cpa`) before proposing paid budgets.
+- If unit economics are missing, explicitly state *"Cannot judge profitability — collect COGS/margin first"* and size test budgets using `meta_analytics.estimate_test_budget(target_cpa)`.

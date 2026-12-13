@@ -27,8 +27,9 @@ if os.path.join(WORKSPACE_DIR, "scripts") not in sys.path:
 from http_client import request_with_retry  # noqa: E402
 
 OFFICIAL_META_MCP_URL = "https://mcp.facebook.com/ads"
-REMOTE_MUTATION_RE = re.compile(
-    r"(?:^|_|-)(?:create|update|edit|patch|put|post|delete|remove|activate|enable|unpause|publish|launch|spend|budget)(?:$|_|-)",
+# Strict READ-ONLY allowlist for remote Meta MCP calls (blocklists miss camelCase names like createAdSet).
+REMOTE_READONLY_ALLOWLIST_RE = re.compile(
+    r"^(?:get|list|read|fetch|search|describe|inspect|query|view|check|insights)[A-Za-z0-9_.\-]*$",
     flags=re.IGNORECASE,
 )
 
@@ -46,23 +47,38 @@ def load_env(path: str = ".env") -> Dict[str, str]:
 
 
 def is_remote_mutation_blocked(mcp_method: str, mcp_params: Dict[str, Any], env: Dict[str, str]) -> Optional[str]:
-    """Block remote MCP write/spend/activation calls unless human enabled ALLOW_REMOTE_MCP_WRITES=true."""
-    allow_writes = (env.get("ALLOW_REMOTE_MCP_WRITES") or os.environ.get("ALLOW_REMOTE_MCP_WRITES") or "false").lower() == "true"
-    if allow_writes:
-        return None
+    """Allow ONLY explicitly read-only remote MCP calls unless per-call human approval_hash + item_id are supplied."""
     if mcp_method == "tools/list":
         return None
-    tool_name = str((mcp_params or {}).get("name") or "")
+    if mcp_method != "tools/call":
+        return f"BLOCKED: Remote MCP method '{mcp_method}' is not on the read-only allowlist."
+
+    tool_name = str((mcp_params or {}).get("name") or "").strip()
     args = (mcp_params or {}).get("arguments") or {}
     status_arg = str(args.get("status") or "").upper()
     if status_arg == "ACTIVE":
-        return f"BLOCKED: Remote MCP call attempted to set status=ACTIVE on '{tool_name}'. Live activation requires human T4 sign-off."
-    if REMOTE_MUTATION_RE.search(tool_name) or mcp_method not in ("tools/list", "tools/call"):
-        return (
-            f"BLOCKED: Remote Meta MCP mutation '{tool_name or mcp_method}' is disabled by default for spend safety. "
-            f"Use meta_create_campaign (always PAUSED) or set ALLOW_REMOTE_MCP_WRITES=true in local .env if you want remote MCP writes."
-        )
-    return None
+        return f"BLOCKED: Remote MCP call attempted to set status=ACTIVE on '{tool_name}'. Live activation requires human sign-off."
+
+    if tool_name and REMOTE_READONLY_ALLOWLIST_RE.match(tool_name):
+        return None
+
+    # Non-read-only tool: require explicit per-call human approval (never an .env bypass switch)
+    approval_hash = str(args.get("_human_approval_hash") or "").strip()
+    item_id = str(args.get("_human_item_id") or "").strip()
+    if approval_hash and item_id:
+        from human_gate import compute_content_hash, require_single_item_approval
+        clean_args = {k: v for k, v in args.items() if not k.startswith("_human_")}
+        exp_hash = compute_content_hash({"tool": tool_name, "arguments": clean_args})
+        try:
+            require_single_item_approval(item_id, f"Remote Meta MCP write ({tool_name})", expected_hash=exp_hash, provided_hash=approval_hash)
+            return None
+        except Exception as exc:
+            return f"BLOCKED: {exc}"
+
+    return (
+        f"BLOCKED: Remote Meta MCP tool '{tool_name or mcp_method}' is not on the read-only allowlist. "
+        f"Use meta_create_campaign (always PAUSED) or supply per-call human approval (_human_item_id + _human_approval_hash)."
+    )
 
 
 LOCAL_TOOLS = [

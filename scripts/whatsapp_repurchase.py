@@ -1,4 +1,15 @@
-﻿"""WhatsApp Cloud API repurchase reminder planner, queue previewer, mock tester, and sender."""
+﻿#!/usr/bin/env python3
+"""WhatsApp Cloud API repurchase reminder planner, queue previewer, mock tester, and sender.
+
+Hardened Round-2 Guarantees:
+- #1: Single canonical calling code (`brand_tokens.json -> market.calling_code` / `DEFAULT_COUNTRY_CODE`),
+      never guesses US `+1`, rejects ambiguous 11-digit numbers starting with `1` unless calling_code=='1',
+      and skips+reports malformed rows into `outputs/whatsapp_skipped_rows.csv` instead of crashing the batch.
+- #2: Chat-native single-item approval (`--reminder-id <ONE_ID> --content-hash <HASH>`), `--all-pending` removed.
+- #3: Requires `opt_in_source` & `opt_in_timestamp`, combines multiple due SKUs into ONE message per customer,
+      verifies Meta template `status == APPROVED` before live send, renders preview from the exact API payload,
+      writes `SENDING` before every POST (never resends `SENDING`/`SENT`/`UNKNOWN`), stops on rate limits (429/130429).
+"""
 from __future__ import annotations
 
 import argparse
@@ -18,25 +29,30 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from compliance_check import assert_copy_compliant, assert_not_placeholder  # noqa: E402
-from http_client import meta_graph_url, request_with_retry  # noqa: E402
-from human_gate import require_human_approval  # noqa: E402
+from http_client import AmbiguousDeliveryError, meta_graph_url, request_with_retry  # noqa: E402
+from human_gate import compute_content_hash, require_single_item_approval  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
-RULES_PATH = "brand/whatsapp_repurchase_rules.json"
-TOKENS_PATH = "brand/brand_tokens.json"
-SUPPRESSION_CSV = "brand/inputs/whatsapp/opt_out_suppression.csv"
-QUEUE_CSV = "outputs/whatsapp_repurchase_queue.csv"
-LIVE_LOG_CSV = "outputs/whatsapp_sent_log.csv"
-MOCK_LOG_CSV = "outputs/whatsapp_mock_log.csv"
-PREVIEW_HTML = "outputs/whatsapp_queue_preview.html"
-PLAN_REPORT_MD = "outputs/whatsapp_plan_report.md"
+RULES_PATH = str(studio_paths.WA_RULES_JSON)
+TOKENS_PATH = str(studio_paths.BRAND_TOKENS_JSON)
+SUPPRESSION_CSV = str(studio_paths.WA_SUPPRESSION_CSV)
+QUEUE_CSV = str(studio_paths.WA_QUEUE_CSV)
+LIVE_LOG_CSV = str(studio_paths.WA_SENT_LOG_CSV)
+MOCK_LOG_CSV = str(studio_paths.WA_MOCK_LOG_CSV)
+SKIPPED_CSV = str(studio_paths.WA_SKIPPED_CSV)
+PREVIEW_HTML = str(studio_paths.WA_PREVIEW_HTML)
+PLAN_REPORT_MD = str(studio_paths.WA_PLAN_REPORT_MD)
 
+RATE_LIMIT_META_CODES = {130429, 80007, 80008, 4, 17, 613}
 SUPPRESSION_HEADERS = ["phone_e164", "opted_out_at", "reason"]
+SKIPPED_HEADERS = ["timestamp_utc", "order_id", "raw_phone", "sku_id", "skip_reason"]
 
 QUEUE_HEADERS = [
     "reminder_id", "created_at", "as_of_date", "order_id", "customer_name",
     "phone_e164", "sku_id", "product_name", "purchase_date", "qty",
     "repurchase_days", "days_since_purchase", "template_name", "language_code",
-    "offer_hook", "product_url", "preview_text", "approval_status", "send_mode",
+    "offer_hook", "product_url", "opt_in_source", "opt_in_timestamp",
+    "content_hash", "preview_text", "approval_status", "send_mode",
     "meta_message_id", "notes",
 ]
 
@@ -51,7 +67,6 @@ def now_utc_str() -> str:
 
 
 def load_env(path: str = ".env") -> Dict[str, str]:
-    """Read key-value pairs silently from .env without printing secrets."""
     env: Dict[str, str] = {}
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
@@ -74,13 +89,15 @@ def load_brand_tokens(path: str = TOKENS_PATH) -> Dict[str, Any]:
 
 
 def resolve_default_country_code(rules_cfg: Dict[str, Any], env: Optional[Dict[str, str]] = None) -> str:
-    """Resolve explicit country calling code (digits only, e.g. '91', '1', '44'). Never guesses '1'."""
+    """Resolve explicit calling code from ONE canonical market schema -> rules -> .env. Never guesses '1'."""
     tokens = load_brand_tokens()
+    market = tokens.get("market") or {}
     e = env if env is not None else load_env()
     raw = (
-        str(rules_cfg.get("defaults", {}).get("country_code", "") or "").strip()
-        or str(tokens.get("default_country_code", "") or "").strip()
-        or str(e.get("DEFAULT_COUNTRY_CODE", "") or os.environ.get("DEFAULT_COUNTRY_CODE", "")).strip()
+        str(market.get("calling_code") or "").strip()
+        or str(tokens.get("default_country_code") or "").strip()
+        or str((rules_cfg.get("defaults") or {}).get("country_code") or "").strip()
+        or str(e.get("DEFAULT_COUNTRY_CODE") or os.environ.get("DEFAULT_COUNTRY_CODE") or "").strip()
     )
     return re.sub(r"\D", "", raw)
 
@@ -105,22 +122,27 @@ def write_csv_rows(path: str, headers: List[str], rows: List[Dict[str, str]]) ->
         writer.writeheader()
         for r in rows:
             writer.writerow({k: r.get(k, "") for k in headers})
+        f.flush()
+        os.fsync(f.fileno())
 
 
-def append_log(log_path: str, entry: Dict[str, str]) -> None:
+def upsert_log_row(log_path: str, entry: Dict[str, str]) -> None:
+    """Crash-safe log write: updates existing reminder_id row or appends, flushing immediately to disk."""
     rows = read_csv_rows(log_path, LOG_HEADERS)
-    rows.append(entry)
+    updated = False
+    for r in rows:
+        if r.get("reminder_id") == entry.get("reminder_id") and r.get("mode") == entry.get("mode"):
+            r.update(entry)
+            updated = True
+            break
+    if not updated:
+        rows.append(entry)
     write_csv_rows(log_path, LOG_HEADERS, rows)
 
 
 def load_suppressed_phones(path: str = SUPPRESSION_CSV) -> Set[str]:
     rows = read_csv_rows(path, SUPPRESSION_HEADERS)
-    out: Set[str] = set()
-    for r in rows:
-        digits = re.sub(r"\D", "", r.get("phone_e164", "") or "")
-        if digits:
-            out.add(digits)
-    return out
+    return {re.sub(r"\D", "", r.get("phone_e164", "") or "") for r in rows if re.sub(r"\D", "", r.get("phone_e164", "") or "")}
 
 
 def action_record_opt_out(phone: str, reason: str = "STOP") -> None:
@@ -145,20 +167,18 @@ def load_rules(path: str = RULES_PATH) -> Dict[str, Any]:
 
 def resolve_rule(rules_cfg: Dict[str, Any], sku_id: str) -> Dict[str, Any]:
     merged = dict(rules_cfg.get("defaults", {}))
-    sku_rule = rules_cfg.get("rules", {}).get(sku_id, {})
-    merged.update(sku_rule)
+    merged.update(rules_cfg.get("rules", {}).get(sku_id, {}))
     merged.setdefault("product_name", sku_id.replace("-", " ").title())
     merged.setdefault("product_url", "")
-    merged.setdefault("enabled", True)
+    merged.setdefault("enabled", False)
     return merged
 
 
 def normalize_phone(raw_phone: str, default_cc: str = "") -> Optional[str]:
     """Normalize phone numbers to E.164 digits (without leading '+').
 
-    Never guesses US '+1': if a local number lacks an explicit `+` or `00` prefix
-    and `default_cc` is empty, raises ValueError instructing the user to configure
-    `country_code` in `brand/whatsapp_repurchase_rules.json` or `.env`.
+    - Never guesses US '+1': local numbers without '+'/'00' require an explicit `default_cc`.
+    - Rejects ambiguous 11-digit numbers starting with '1' when no '+' prefix is given and `default_cc != '1'`.
     """
     raw = (raw_phone or "").strip()
     if not raw:
@@ -174,26 +194,34 @@ def normalize_phone(raw_phone: str, default_cc: str = "") -> Optional[str]:
         if len(digits) == 11 and digits.startswith("0"):
             if not cc:
                 raise ValueError(
-                    f"Local phone '{raw_phone}' has no country code (+/00) and DEFAULT_COUNTRY_CODE is unset. "
-                    f"Set defaults.country_code in {RULES_PATH} or DEFAULT_COUNTRY_CODE in .env."
+                    f"Local phone '{raw_phone}' has no country code (+/00) and calling_code is unset. "
+                    "Set market.calling_code in brand/brand_tokens.json or DEFAULT_COUNTRY_CODE in .env."
                 )
             digits = cc + digits[1:]
         elif len(digits) == 10:
             if not cc:
                 raise ValueError(
-                    f"10-digit local phone '{raw_phone}' has no country code (+/00) and DEFAULT_COUNTRY_CODE is unset. "
-                    f"Set defaults.country_code in {RULES_PATH} or DEFAULT_COUNTRY_CODE in .env (never silently assuming +1)."
+                    f"10-digit local phone '{raw_phone}' has no country code (+/00) and calling_code is unset. "
+                    "Set market.calling_code in brand/brand_tokens.json or DEFAULT_COUNTRY_CODE in .env (never assuming +1)."
                 )
             digits = cc + digits
-        elif cc and not digits.startswith(cc) and len(digits) < 11:
-            return None
+        elif len(digits) == 11 and digits.startswith("1"):
+            if cc != "1":
+                raise ValueError(
+                    f"Ambiguous 11-digit phone '{raw_phone}' starting with '1' without '+' prefix (calling_code='{cc or 'unset'}'). "
+                    "Prefix with '+' (e.g. +1...) or verify the subscriber's country code."
+                )
+        elif cc and not digits.startswith(cc):
+            raise ValueError(f"Ambiguous phone '{raw_phone}' without '+' prefix does not match calling_code '{cc}'.")
+        elif not cc:
+            raise ValueError(f"Phone '{raw_phone}' lacks '+' prefix and no calling_code is configured.")
 
     if not (11 <= len(digits) <= 15):
-        return None
+        raise ValueError(f"Normalized phone '{digits}' has invalid E.164 length ({len(digits)} digits).")
     if digits.startswith("91") and len(digits) != 12:
-        return None
+        raise ValueError(f"Indian (+91) phone '{digits}' must be 12 digits.")
     if digits.startswith("1") and len(digits) != 11:
-        return None
+        raise ValueError(f"NANP (+1) phone '{digits}' must be 11 digits.")
     return digits
 
 
@@ -209,503 +237,434 @@ def parse_date(val: str) -> Optional[date]:
         return None
 
 
-def build_preview_text(
-    customer_name: str, product_name: str, repurchase_days: int, offer_hook: str, product_url: str
-) -> str:
-    first_name = (customer_name or "there").strip().split()[0]
-    link_part = f" Reorder here: {product_url}" if product_url else ""
-    return (
-        f"Hi {first_name}, it has been ~{repurchase_days} days since your {product_name} order â€” "
-        f"time for a fresh restock to keep your routine consistent. {offer_hook}.{link_part} "
-        f"Reply STOP to opt out."
-    )
-
-
-def build_cloud_payload(row: Dict[str, str]) -> Dict[str, Any]:
-    """Build an official Meta WhatsApp Cloud API template message payload."""
-    first_name = (row.get("customer_name") or "Friend").strip().split()[0]
-    params = [
-        {"type": "text", "text": first_name},
-        {"type": "text", "text": row.get("product_name", "")},
-        {"type": "text", "text": str(row.get("repurchase_days", "45"))},
-        {"type": "text", "text": row.get("offer_hook", "Fresh batch ready")},
-        {"type": "text", "text": row.get("product_url", "") or "Direct Store"},
-    ]
+def build_meta_template_payload(row: Dict[str, str]) -> Dict[str, Any]:
+    """Build the EXACT Meta WhatsApp Cloud API JSON payload (used for both preview and live POST)."""
+    first_name = (row.get("customer_name") or "there").strip().split()[0]
     return {
         "messaging_product": "whatsapp",
-        "recipient_type": "individual",
         "to": row["phone_e164"],
         "type": "template",
         "template": {
             "name": row.get("template_name") or "repurchase_reminder_v1",
             "language": {"code": row.get("language_code") or "en"},
-            "components": [{"type": "body", "parameters": params}],
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": first_name},
+                        {"type": "text", "text": row.get("product_name", "")},
+                        {"type": "text", "text": str(row.get("repurchase_days", ""))},
+                        {"type": "text", "text": row.get("offer_hook", "")},
+                        {"type": "text", "text": row.get("product_url", "")},
+                    ],
+                }
+            ],
         },
     }
 
 
-def render_html_preview() -> None:
-    rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
-    cards: List[str] = []
-    for r in rows:
-        status = r.get("approval_status", "PENDING_APPROVAL")
-        color = "#D4AF37" if status == "PENDING_APPROVAL" else ("#2E8B57" if status in ("APPROVED", "SENT") else "#8B2635")
-        cards.append(
-            f"<div style='border:1px solid #D8C3A5;border-radius:12px;padding:16px;width:360px;background:#1A3C34;color:#FAF6F0;'>"
-            f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-            f"<strong>{html.escape(r.get('reminder_id', ''))}</strong>"
-            f"<span style='background:{color};color:#12100E;padding:3px 10px;border-radius:12px;font-weight:700;font-size:12px;'>{html.escape(status)}</span>"
-            f"</div>"
-            f"<p style='font-size:13px;color:#E6D2B5;margin:8px 0 4px;'>{html.escape(r.get('customer_name', ''))} Â· +{html.escape(r.get('phone_e164', ''))}</p>"
-            f"<p style='font-size:12px;color:#D8C3A5;margin:0 0 8px;'>SKU: {html.escape(r.get('product_name', ''))} (Freq: {html.escape(r.get('repurchase_days', ''))}d Â· Elapsed: {html.escape(r.get('days_since_purchase', ''))}d)</p>"
-            f"<div style='background:#245247;padding:10px;border-radius:8px;font-size:13px;line-height:1.45;'>{html.escape(r.get('preview_text', ''))}</div>"
-            f"<p style='font-size:11px;color:#D8C3A5;margin:8px 0 0;'>Template: {html.escape(r.get('template_name', ''))} | Order: {html.escape(r.get('order_id', ''))}</p>"
-            f"</div>"
-        )
-    page = (
-        "<!doctype html><html><head><meta charset='utf-8'><title>WhatsApp Repurchase Queue</title></head>"
-        "<body style='font-family:Poppins,sans-serif;background:#12100E;color:#FAF6F0;padding:24px;'>"
-        "<h1 style='color:#D4AF37;margin-top:0;'>WhatsApp Repurchase Reminder Queue</h1>"
-        f"<p style='color:#D8C3A5;'>Total queued items: {len(rows)} Â· Live sends require explicit human approval</p>"
-        f"<div style='display:flex;flex-wrap:wrap;gap:16px;'>{''.join(cards) or '<p>No reminders staged yet.</p>'}</div>"
-        "</body></html>"
+def render_payload_preview(payload: Dict[str, Any]) -> str:
+    """Render human-readable preview directly from the exact Meta template components payload."""
+    tmpl = payload.get("template") or {}
+    params = (((tmpl.get("components") or [{}])[0]).get("parameters") or [])
+    vals = [str(p.get("text", "")) for p in params]
+    name = vals[0] if len(vals) > 0 else "there"
+    prod = vals[1] if len(vals) > 1 else ""
+    days = vals[2] if len(vals) > 2 else ""
+    hook = vals[3] if len(vals) > 3 else ""
+    url = vals[4] if len(vals) > 4 else ""
+    return (
+        f"[Template: {tmpl.get('name')} ({(tmpl.get('language') or {}).get('code')})]\n"
+        f"Hi {name}, it has been about {days} days since your {prod} order. {hook}\n"
+        f"Reorder: {url}\nReply STOP to opt out."
     )
-    os.makedirs("outputs", exist_ok=True)
-    with open(PREVIEW_HTML, "w", encoding="utf-8") as f:
-        f.write(page)
 
 
-def action_verify(env: Dict[str, str]) -> None:
-    tok = env.get("WHATSAPP_CLOUD_TOKEN", "")
-    phone_id = env.get("WHATSAPP_PHONE_NUMBER_ID", "")
-    waba_id = env.get("WHATSAPP_BUSINESS_ACCOUNT_ID", "")
-    if not tok or not phone_id:
-        print("[NOT READY] Set WHATSAPP_CLOUD_TOKEN and WHATSAPP_PHONE_NUMBER_ID in .env (see .env.example).")
-        print("            Offline planning & mock mode (--action plan-repurchase / --mock) work without API keys.")
+def check_template_approved(token: str, waba_id: str, template_name: str, graph_base: str) -> None:
+    """Verify the Meta WhatsApp template exists and has status == APPROVED before sending live."""
+    if not waba_id:
         return
-    graph_url = meta_graph_url(env)
-    res = request_with_retry(
+    resp = request_with_retry(
         "GET",
-        f"{graph_url}/{phone_id}",
-        params={"fields": "id,display_phone_number,verified_name,quality_rating,code_verification_status"},
-        headers={"Authorization": f"Bearer {tok}"},
+        f"{graph_base}/{waba_id}/message_templates",
+        params={"name": template_name, "fields": "name,status,language", "access_token": token},
         timeout=20,
-    ).json()
-    if "error" in res:
-        raise RuntimeError(f"WhatsApp API verify error: {res['error'].get('message', 'unknown')}")
-    print(f"[OK] Connected WhatsApp Number: {res.get('verified_name')} ({res.get('display_phone_number')}) | Quality: {res.get('quality_rating')}")
-    if waba_id:
-        tpl = request_with_retry(
-            "GET",
-            f"{graph_url}/{waba_id}/message_templates",
-            params={"fields": "name,status,category,language", "limit": 25},
-            headers={"Authorization": f"Bearer {tok}"},
-            timeout=20,
-        ).json()
-        approved = [f"{t.get('name')} ({t.get('language')})" for t in tpl.get("data", []) if t.get("status") == "APPROVED"]
-        print(f"[OK] Approved Templates ({len(approved)}): {', '.join(approved) if approved else 'None yet'}")
-
-
-def action_list_rules() -> None:
-    cfg = load_rules()
-    print("=== Default Repurchase Settings ===")
-    print(json.dumps(cfg.get("defaults", {}), indent=2))
-    print("\n=== Per-SKU Repurchase Rules ===")
-    for sku, r in cfg.get("rules", {}).items():
-        state = "ON " if r.get("enabled", True) else "OFF"
-        print(f"  [{state}] {sku:<28} | {r.get('repurchase_days', 45):>3} days | tpl={r.get('template_name')} | {r.get('product_name')}")
-
-
-def action_set_rule(args: argparse.Namespace) -> None:
-    if not args.sku_id:
-        raise ValueError("--sku-id is required for --action set-rule.")
-    cfg = load_rules()
-    rules = cfg.setdefault("rules", {})
-    entry = rules.setdefault(args.sku_id, {"product_name": args.sku_id.replace("-", " ").title(), "enabled": True})
-    if args.repurchase_days is not None:
-        if args.repurchase_days < 7 or args.repurchase_days > 365:
-            raise ValueError("--repurchase-days must be between 7 and 365.")
-        entry["repurchase_days"] = args.repurchase_days
-    if args.template_name:
-        entry["template_name"] = args.template_name
-    if args.offer_hook:
-        assert_copy_compliant([args.offer_hook], context=f"WhatsApp offer_hook ({args.sku_id})")
-        entry["offer_hook"] = args.offer_hook
-    if args.enabled is not None:
-        entry["enabled"] = args.enabled.lower() == "true"
-    if args.country_code is not None:
-        cfg.setdefault("defaults", {})["country_code"] = re.sub(r"\D", "", args.country_code)
-    with open(RULES_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-    print(f"[OK] Updated repurchase rule for '{args.sku_id}': {json.dumps(entry)}")
-
-
-def evaluate_purchase_row(
-    row: Dict[str, str],
-    as_of: date,
-    rules_cfg: Dict[str, Any],
-    default_cc: str,
-    suppressed_phones: Set[str],
-    latest_by_buyer_sku: Dict[Tuple[str, str], date],
-    sent_keys: Set[Tuple[str, str, str]],
-    sent_orders: Set[str],
-    queued_orders: Set[str],
-    last_sent_by_buyer_sku: Dict[Tuple[str, str], date],
-    include_overdue: bool,
-    sku_filter: str,
-) -> Tuple[str, Optional[Dict[str, str]]]:
-    order_id = (row.get("order_id") or "").strip()
-    sku_id = (row.get("sku_id") or "").strip()
-    if sku_filter and sku_id != sku_filter:
-        return "FILTERED_SKU", None
-    if not is_opted_in(row.get("opt_in", "")):
-        return "OPTED_OUT", None
-
-    phone_e164 = normalize_phone(row.get("phone", ""), default_cc)
-    if not phone_e164:
-        return "INVALID_PHONE", None
-    if phone_e164 in suppressed_phones:
-        return "SUPPRESSED_STOP_LIST", None
-
-    rule = resolve_rule(rules_cfg, sku_id)
-    if not rule.get("enabled", True):
-        return "RULE_DISABLED", None
-
-    p_date = parse_date(row.get("purchase_date", ""))
-    if not p_date or p_date > as_of:
-        return "INVALID_DATE", None
-
-    newest = latest_by_buyer_sku.get((phone_e164, sku_id))
-    if newest and newest > p_date:
-        return "ALREADY_REPURCHASED", None
-
-    if order_id in queued_orders:
-        return "ALREADY_QUEUED", None
-    if order_id in sent_orders or (order_id, sku_id, phone_e164) in sent_keys:
-        return "ALREADY_REMINDED_ORDER", None
-
-    qty = max(1, int(float(row.get("qty") or 1)))
-    base_days = int(rule.get("repurchase_days", 45))
-    cycle_days = base_days * qty if rule.get("scale_by_qty", True) else base_days
-    window_days = int(rule.get("window_days", 14))
-    elapsed = (as_of - p_date).days
-
-    if elapsed < cycle_days:
-        return "NOT_DUE_YET", None
-    if not include_overdue and elapsed > (cycle_days + window_days):
-        return "OUTSIDE_WINDOW_OVERDUE", None
-
-    cooldown = int(rule.get("min_days_between_reminders", 14))
-    last_sent = last_sent_by_buyer_sku.get((phone_e164, sku_id))
-    if last_sent and (as_of - last_sent).days < cooldown:
-        return "COOLDOWN_ACTIVE", None
-
-    preview_text = build_preview_text(
-        row.get("customer_name", ""), rule["product_name"], cycle_days, rule["offer_hook"], rule["product_url"]
     )
-    assert_copy_compliant([rule.get("offer_hook", ""), preview_text], context=f"WhatsApp reminder ({sku_id})")
+    data = resp.json()
+    if "error" in data:
+        raise RuntimeError(f"Template status check failed for '{template_name}': {data['error']}")
+    matches = [t for t in data.get("data", []) if t.get("name") == template_name]
+    if not matches:
+        raise RuntimeError(f"WhatsApp template '{template_name}' not found on WABA {waba_id}.")
+    approved = [t for t in matches if str(t.get("status", "")).upper() == "APPROVED"]
+    if not approved:
+        statuses = [t.get("status") for t in matches]
+        raise RuntimeError(f"WhatsApp template '{template_name}' is not APPROVED (status={statuses}).")
 
-    return "DUE", {
-        "order_id": order_id,
-        "customer_name": (row.get("customer_name") or "").strip(),
-        "phone_e164": phone_e164,
-        "sku_id": sku_id,
-        "product_name": rule["product_name"],
-        "purchase_date": p_date.isoformat(),
-        "qty": str(qty),
-        "repurchase_days": str(cycle_days),
-        "days_since_purchase": str(elapsed),
-        "template_name": rule.get("template_name", "repurchase_reminder_v1"),
-        "language_code": rule.get("language_code", "en"),
-        "offer_hook": rule.get("offer_hook", ""),
-        "product_url": rule.get("product_url", ""),
-        "preview_text": preview_text,
+
+def plan_due_reminders(
+    orders_csv: str,
+    as_of_str: str = "",
+    *,
+    rules_path: str = RULES_PATH,
+    suppression_csv: str = SUPPRESSION_CSV,
+    live_log_csv: str = LIVE_LOG_CSV,
+    skipped_csv: str = SKIPPED_CSV,
+    default_cc_override: Optional[str] = None,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    """Plan due reminders: skips+reports bad phones & missing consent, combines multiple SKUs per customer into 1 message."""
+    if not os.path.exists(orders_csv):
+        raise FileNotFoundError(f"Orders CSV not found: {orders_csv}")
+
+    rules_cfg = load_rules(rules_path)
+    default_cc = default_cc_override if default_cc_override is not None else resolve_default_country_code(rules_cfg)
+    suppressed = load_suppressed_phones(suppression_csv)
+    as_of = parse_date(as_of_str) or datetime.now(timezone.utc).date()
+
+    # Load prior sent/sending/unknown log to prevent duplicate sends within cooldown
+    sent_rows = read_csv_rows(live_log_csv, LOG_HEADERS)
+    already_sent_keys: Set[Tuple[str, str]] = {
+        (r.get("phone_e164", ""), r.get("order_id", ""))
+        for r in sent_rows
+        if r.get("status", "").upper() in {"SENT", "SENDING", "UNKNOWN"}
     }
 
+    skipped: List[Dict[str, str]] = []
+    grouped_by_phone: Dict[str, List[Dict[str, Any]]] = {}
 
-def action_plan_repurchase(args: argparse.Namespace, env: Dict[str, str]) -> None:
-    if not os.path.exists(args.input_csv):
-        raise FileNotFoundError(f"Purchase CSV not found: {args.input_csv}")
-
-    as_of = parse_date(args.as_of_date) if args.as_of_date else datetime.now(timezone.utc).date()
-    if not as_of:
-        raise ValueError(f"Invalid --as-of-date: {args.as_of_date}")
-
-    rules_cfg = load_rules()
-    default_cc = re.sub(r"\D", "", args.country_code) if args.country_code else resolve_default_country_code(rules_cfg, env)
-    suppressed_phones = load_suppressed_phones()
-
-    with open(args.input_csv, "r", encoding="utf-8") as f:
+    with open(orders_csv, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        fieldnames = set(reader.fieldnames or [])
-        purchases = list(reader)
+        for row in reader:
+            order_id = (row.get("order_id") or "").strip()
+            raw_phone = (row.get("phone") or row.get("phone_e164") or "").strip()
+            sku_id = (row.get("sku_id") or row.get("handle") or "").strip()
 
-    if purchases and not ({"consent_timestamp", "consent_date", "opt_in_source"} & fieldnames):
-        print(
-            "[CONSENT AUDIT NOTICE] Purchase CSV has 'opt_in' boolean without 'consent_date'/'opt_in_source' columns. "
-            "Recommended: export consent provenance columns from your CRM/checkout."
+            # 1. Opt-in + provenance gate (#3)
+            if not is_opted_in(row.get("whatsapp_opt_in") or row.get("opt_in") or ""):
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "not_opted_in"})
+                continue
+            opt_src = (row.get("opt_in_source") or "").strip()
+            opt_ts = (row.get("opt_in_timestamp") or "").strip()
+            if not opt_src or not opt_ts:
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "missing_opt_in_source_or_timestamp"})
+                continue
+
+            # 2. Phone normalization (skip & report bad rows instead of crashing whole run) (#1)
+            try:
+                phone_e164 = normalize_phone(raw_phone, default_cc)
+                if not phone_e164:
+                    raise ValueError("Empty phone number")
+            except ValueError as exc:
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": f"invalid_phone: {exc}"})
+                continue
+
+            # 3. STOP suppression check (#3)
+            if phone_e164 in suppressed:
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "opted_out_suppression"})
+                continue
+
+            # 4. Rule & timing check
+            rule = resolve_rule(rules_cfg, sku_id)
+            if not rule.get("enabled"):
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "sku_rule_disabled"})
+                continue
+
+            pdate = parse_date(row.get("purchase_date") or "")
+            if not pdate:
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "invalid_purchase_date"})
+                continue
+
+            qty = max(1, int(float(row.get("qty") or 1)))
+            base_days = int(rule.get("repurchase_days", 45))
+            rep_days = base_days * qty if rule.get("scale_by_qty", True) else base_days
+            win_days = int(rule.get("window_days", 14))
+            days_since = (as_of - pdate).days
+            if not (rep_days <= days_since <= rep_days + win_days):
+                continue
+
+            if (phone_e164, order_id) in already_sent_keys:
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "already_sent_or_in_flight"})
+                continue
+
+            grouped_by_phone.setdefault(phone_e164, []).append(
+                {
+                    "order_id": order_id,
+                    "customer_name": (row.get("customer_name") or "there").strip(),
+                    "phone_e164": phone_e164,
+                    "sku_id": sku_id,
+                    "product_name": rule["product_name"],
+                    "purchase_date": pdate.isoformat(),
+                    "qty": qty,
+                    "repurchase_days": rep_days,
+                    "days_since_purchase": days_since,
+                    "template_name": rule.get("template_name", "repurchase_reminder_v1"),
+                    "language_code": rule.get("language_code", "en"),
+                    "offer_hook": rule.get("offer_hook", "Time to restock your routine."),
+                    "product_url": rule.get("product_url", ""),
+                    "opt_in_source": opt_src,
+                    "opt_in_timestamp": opt_ts,
+                }
+            )
+
+    # Combine multiple due SKUs for the SAME customer into ONE combined message (#3)
+    planned: List[Dict[str, str]] = []
+    ts_now = now_utc_str()
+    for idx, (phone_e164, items) in enumerate(sorted(grouped_by_phone.items()), 1):
+        primary = items[0]
+        combined_products = " & ".join(dict.fromkeys(it["product_name"] for it in items))
+        combined_skus = ",".join(dict.fromkeys(it["sku_id"] for it in items))
+        combined_orders = ",".join(dict.fromkeys(it["order_id"] for it in items if it["order_id"]))
+        rem_id = f"WA-{as_of.strftime('%Y%m%d')}-{idx:04d}"
+
+        entry: Dict[str, str] = {
+            "reminder_id": rem_id,
+            "created_at": ts_now,
+            "as_of_date": as_of.isoformat(),
+            "order_id": combined_orders,
+            "customer_name": primary["customer_name"],
+            "phone_e164": phone_e164,
+            "sku_id": combined_skus,
+            "product_name": combined_products,
+            "purchase_date": primary["purchase_date"],
+            "qty": str(sum(int(it["qty"]) for it in items)),
+            "repurchase_days": str(primary["repurchase_days"]),
+            "days_since_purchase": str(primary["days_since_purchase"]),
+            "template_name": primary["template_name"],
+            "language_code": primary["language_code"],
+            "offer_hook": primary["offer_hook"],
+            "product_url": primary["product_url"],
+            "opt_in_source": primary["opt_in_source"],
+            "opt_in_timestamp": primary["opt_in_timestamp"],
+            "approval_status": "PENDING_APPROVAL",
+            "send_mode": "STAGED",
+            "meta_message_id": "",
+            "notes": f"Combined {len(items)} due SKU(s) into 1 customer message" if len(items) > 1 else "Single due SKU",
+        }
+        payload = build_meta_template_payload(entry)
+        entry["content_hash"] = compute_content_hash(payload)
+        entry["preview_text"] = render_payload_preview(payload)
+        assert_copy_compliant([entry["offer_hook"], entry["preview_text"]], context=f"WhatsApp plan ({rem_id})")
+        planned.append(entry)
+
+    if skipped:
+        write_csv_rows(skipped_csv, SKIPPED_HEADERS, skipped)
+
+    return planned, skipped
+
+
+def build_html_preview(queue_csv: str = QUEUE_CSV, preview_html: str = PREVIEW_HTML) -> None:
+    rows = read_csv_rows(queue_csv, QUEUE_HEADERS)
+    cards = []
+    for r in rows:
+        cards.append(
+            f"<div class='card'><b>{html.escape(r.get('reminder_id',''))}</b> "
+            f"[{html.escape(r.get('approval_status',''))}] hash=<code>{html.escape(r.get('content_hash',''))}</code><br/>"
+            f"To: +{html.escape(r.get('phone_e164',''))} · Consent: {html.escape(r.get('opt_in_source',''))} ({html.escape(r.get('opt_in_timestamp',''))})<br/>"
+            f"<pre>{html.escape(r.get('preview_text',''))}</pre></div>"
         )
+    doc = (
+        "<!doctype html><html><head><meta charset='utf-8'><title>WhatsApp Queue Preview</title>"
+        "<style>body{font-family:sans-serif;background:#14171A;color:#fff;padding:24px}"
+        ".card{background:#1E242B;border:1px solid #D9A441;border-radius:10px;padding:14px;margin-bottom:14px}"
+        "pre{white-space:pre-wrap;background:#0e1114;padding:10px;border-radius:6px}</style></head>"
+        f"<body><h1>WhatsApp Repurchase Preview Queue</h1>{''.join(cards) or '<p>No queued reminders.</p>'}</body></html>"
+    )
+    os.makedirs(os.path.dirname(preview_html) or ".", exist_ok=True)
+    with open(preview_html, "w", encoding="utf-8") as f:
+        f.write(doc)
 
-    latest_by_buyer_sku: Dict[Tuple[str, str], date] = {}
-    for p in purchases:
-        ph = normalize_phone(p.get("phone", ""), default_cc)
-        dt = parse_date(p.get("purchase_date", ""))
-        sku = (p.get("sku_id") or "").strip()
-        if ph and dt and sku and dt <= as_of:
-            prev = latest_by_buyer_sku.get((ph, sku))
-            if not prev or dt > prev:
-                latest_by_buyer_sku[(ph, sku)] = dt
 
-    log_path = MOCK_LOG_CSV if args.mode == "mock" else LIVE_LOG_CSV
-    logs = read_csv_rows(log_path, LOG_HEADERS)
-    sent_orders = {r.get("order_id", "") for r in logs if r.get("status") in ("SENT", "MOCK_SENT") and r.get("order_id")}
-    sent_keys = {
-        (r.get("order_id", ""), r.get("sku_id", ""), r.get("phone_e164", ""))
-        for r in logs
-        if r.get("status") in ("SENT", "MOCK_SENT")
+def send_single_reminder(
+    reminder_id: str,
+    *,
+    content_hash: str,
+    mock_mode: bool = False,
+    queue_csv: str = QUEUE_CSV,
+    live_log_csv: str = LIVE_LOG_CSV,
+    mock_log_csv: str = MOCK_LOG_CSV,
+    suppression_csv: str = SUPPRESSION_CSV,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Send ONE exact WhatsApp reminder with hash-locked approval, SENDING-before-POST crash safety, and rate-limit stop."""
+    rows = read_csv_rows(queue_csv, QUEUE_HEADERS)
+    target = next((r for r in rows if r.get("reminder_id") == reminder_id), None)
+    if not target:
+        raise KeyError(f"Reminder '{reminder_id}' not found in {queue_csv}")
+
+    payload = build_meta_template_payload(target)
+    expected_hash = compute_content_hash(payload)
+
+    # Re-verify STOP suppression before sending
+    suppressed = load_suppressed_phones(suppression_csv)
+    if target.get("phone_e164", "") in suppressed:
+        target["approval_status"] = "SUPPRESSED_STOP"
+        write_csv_rows(queue_csv, QUEUE_HEADERS, rows)
+        raise PermissionError(f"Blocked: +{target.get('phone_e164')} is on the STOP suppression list.")
+
+    # Verify consent provenance (#3)
+    if not (target.get("opt_in_source") and target.get("opt_in_timestamp")):
+        raise PermissionError(f"Blocked: '{reminder_id}' is missing opt_in_source or opt_in_timestamp.")
+
+    # Verify compliance & non-placeholder URL (#6, #7)
+    assert_copy_compliant([target.get("offer_hook", ""), target.get("preview_text", "")], context=f"WhatsApp send ({reminder_id})")
+    if not mock_mode:
+        assert_not_placeholder(urls=[target.get("product_url", "")], texts=[target.get("product_name", "")], context=f"WhatsApp live ({reminder_id})")
+
+    # Crash-safe deduplication check: NEVER resend SENDING / SENT / UNKNOWN (#3, New #B)
+    log_path = mock_log_csv if mock_mode else live_log_csv
+    prior_logs = read_csv_rows(log_path, LOG_HEADERS)
+    for pl in prior_logs:
+        if pl.get("reminder_id") == reminder_id and pl.get("status", "").upper() in {"SENT", "SENDING", "UNKNOWN"}:
+            return {
+                "reminder_id": reminder_id,
+                "status": f"SKIPPED_ALREADY_{pl.get('status', '').upper()}",
+                "meta_message_id": pl.get("meta_message_id", ""),
+            }
+
+    if mock_mode:
+        mock_id = f"wamid.MOCK_{int(time.time())}"
+        upsert_log_row(
+            mock_log_csv,
+            {
+                "timestamp_utc": now_utc_str(),
+                "mode": "mock",
+                "reminder_id": reminder_id,
+                "order_id": target.get("order_id", ""),
+                "phone_e164": target.get("phone_e164", ""),
+                "sku_id": target.get("sku_id", ""),
+                "status": "MOCK_SENT",
+                "meta_message_id": mock_id,
+                "error": "",
+            },
+        )
+        return {"reminder_id": reminder_id, "status": "MOCK_SENT", "meta_message_id": mock_id}
+
+    # Live send requires single-item, hash-locked, time-bounded human approval (#2)
+    require_single_item_approval(
+        reminder_id,
+        "Live WhatsApp send",
+        expected_hash=expected_hash,
+        provided_hash=content_hash,
+        staged_or_approved_at=target.get("created_at", ""),
+    )
+
+    e = env if env is not None else load_env()
+    token = e.get("WHATSAPP_CLOUD_TOKEN", "")
+    phone_id = e.get("WHATSAPP_PHONE_NUMBER_ID", "")
+    waba_id = e.get("WHATSAPP_BUSINESS_ACCOUNT_ID", "")
+    if not token or not phone_id:
+        raise RuntimeError("WHATSAPP_CLOUD_TOKEN and WHATSAPP_PHONE_NUMBER_ID must be set in .env.")
+
+    graph_base = meta_graph_url(e)
+    check_template_approved(token, waba_id, payload["template"]["name"], graph_base)
+
+    # Mark SENDING and flush to disk BEFORE making the HTTP POST (#3)
+    log_entry = {
+        "timestamp_utc": now_utc_str(),
+        "mode": "live",
+        "reminder_id": reminder_id,
+        "order_id": target.get("order_id", ""),
+        "phone_e164": target.get("phone_e164", ""),
+        "sku_id": target.get("sku_id", ""),
+        "status": "SENDING",
+        "meta_message_id": "",
+        "error": "",
     }
-    last_sent_by_buyer_sku: Dict[Tuple[str, str], date] = {}
-    for l in logs:
-        if l.get("status") in ("SENT", "MOCK_SENT"):
-            ts_val = l.get("timestamp_utc") or l.get("timestamp_ist") or ""
-            dt = parse_date(ts_val)
-            k = (l.get("phone_e164", ""), l.get("sku_id", ""))
-            if dt and (k not in last_sent_by_buyer_sku or dt > last_sent_by_buyer_sku[k]):
-                last_sent_by_buyer_sku[k] = dt
+    upsert_log_row(live_log_csv, log_entry)
 
-    queue_rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
-    queued_orders = {r.get("order_id", "") for r in queue_rows if r.get("approval_status") in ("PENDING_APPROVAL", "APPROVED")}
-
-    decisions: Dict[str, int] = {}
-    staged_now: List[str] = []
-    base_ts = int(time.time())
-    for idx, p in enumerate(purchases):
-        reason, candidate = evaluate_purchase_row(
-            p, as_of, rules_cfg, default_cc, suppressed_phones, latest_by_buyer_sku,
-            sent_keys, sent_orders, queued_orders, last_sent_by_buyer_sku,
-            args.include_overdue, args.sku_filter,
-        )
-        decisions[reason] = decisions.get(reason, 0) + 1
-        if reason == "DUE" and candidate:
-            rid = f"WA-{base_ts}-{idx + 1}"
-            candidate.update({
-                "reminder_id": rid,
-                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                "as_of_date": as_of.isoformat(),
-                "approval_status": "PENDING_APPROVAL",
-                "send_mode": args.mode.upper(),
-                "meta_message_id": "",
-                "notes": "Review in outputs/whatsapp_queue_preview.html before approving",
-            })
-            queue_rows.append(candidate)
-            queued_orders.add(candidate["order_id"])
-            staged_now.append(rid)
-
-    write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, queue_rows)
-    render_html_preview()
-
-    report_lines = [
-        "# WhatsApp Repurchase Plan Report",
-        f"- **As-of Date:** {as_of.isoformat()} | **Mode:** `{args.mode}` | **Input CSV:** `{args.input_csv}`",
-        f"- **Total Rows Evaluated:** {len(purchases)} | **Newly Staged (`PENDING_APPROVAL`):** {len(staged_now)}",
-        "", "## Decision Breakdown", "", "| Outcome | Count |", "|---|---:|",
-    ]
-    for k, v in sorted(decisions.items()):
-        report_lines.append(f"| {k} | {v} |")
-    with open(PLAN_REPORT_MD, "w", encoding="utf-8") as f:
-        f.write("\n".join(report_lines) + "\n")
-
-    print(f"[OK] Evaluated {len(purchases)} row(s) as of {as_of.isoformat()} | Staged {len(staged_now)} DUE reminder(s): {staged_now}")
-    print(f"     Breakdown: {decisions}")
-    print(f"     Review HTML: {PREVIEW_HTML} | Report: {PLAN_REPORT_MD}")
-
-
-def action_approve(args: argparse.Namespace) -> None:
-    rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
-    if not args.reminder_id and not args.all_pending:
-        raise ValueError("Pass --reminder-id <ID> (comma-separated allowed) or --all-pending.")
-    targets = {x.strip() for x in args.reminder_id.split(",") if x.strip()} if args.reminder_id else set()
-    matching = [
-        r for r in rows
-        if r.get("approval_status") == "PENDING_APPROVAL" and (args.all_pending or r.get("reminder_id") in targets)
-    ]
-    if not matching:
-        raise KeyError("No matching PENDING_APPROVAL reminders found to approve.")
-
-    gate_target = "ALL_PENDING_WHATSAPP" if args.all_pending else ",".join(sorted(r["reminder_id"] for r in matching))
-    provenance = require_human_approval(gate_target, "Approve WhatsApp reminders")
-
-    approved_ids: List[str] = []
-    for r in matching:
-        r["approval_status"] = "APPROVED"
-        r["notes"] = f"Approved ({provenance}) on {now_utc_str()}"
-        approved_ids.append(r["reminder_id"])
-
-    write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
-    render_html_preview()
-    print(f"[OK] Approved {len(approved_ids)} reminder(s): {approved_ids} (still NOT sent).")
-
-
-def action_send_approved(args: argparse.Namespace, env: Dict[str, str]) -> None:
-    if not (args.confirm_live or args.dry_run or args.mock):
-        raise PermissionError("Refusing to send: pass --confirm-live (after human approval), --dry-run, or --mock.")
-
-    rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
-    targets = {x.strip() for x in args.reminder_id.split(",") if x.strip()} if args.reminder_id else set()
-    to_send = [
-        r for r in rows
-        if r.get("approval_status") == "APPROVED" and (not targets or r.get("reminder_id") in targets)
-    ]
-    if not to_send:
-        raise RuntimeError("No APPROVED reminders found matching selection.")
-
-    suppressed_phones = load_suppressed_phones()
-    tok = env.get("WHATSAPP_CLOUD_TOKEN", "")
-    phone_id = env.get("WHATSAPP_PHONE_NUMBER_ID", "")
-
-    if args.confirm_live and not (args.dry_run or args.mock):
-        gate_target = ",".join(sorted(r["reminder_id"] for r in to_send))
-        require_human_approval(gate_target, "Live WhatsApp Cloud API broadcast")
-        if not tok or not phone_id:
-            raise RuntimeError("WHATSAPP_CLOUD_TOKEN and WHATSAPP_PHONE_NUMBER_ID must be set in .env for --confirm-live.")
-        for r in to_send:
-            assert_copy_compliant([r.get("offer_hook", ""), r.get("preview_text", "")], context=f"WhatsApp live send ({r['reminder_id']})")
-            assert_not_placeholder(
-                urls=[r.get("product_url", "")] if r.get("product_url") else [],
-                texts=[r.get("product_name", ""), r.get("preview_text", "")],
-                context=f"WhatsApp live send ({r['reminder_id']})",
-            )
-
-    graph_url = meta_graph_url(env)
-    results: List[str] = []
-    for r in to_send:
-        rid = r["reminder_id"]
-        ph = re.sub(r"\D", "", r.get("phone_e164", "") or "")
-        if ph in suppressed_phones:
-            r["approval_status"] = "SUPPRESSED_STOP"
-            r["notes"] = f"Blocked at send time by STOP suppression list ({now_utc_str()})"
-            if not args.dry_run:
-                write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
-            results.append(f"SUPPRESSED_STOP:{rid}")
-            continue
-
-        # Crash-safe idempotency check right before each individual send
-        active_log = MOCK_LOG_CSV if args.mock else LIVE_LOG_CSV
-        prior_logs = read_csv_rows(active_log, LOG_HEADERS)
-        already_sent = any(
-            l.get("status") in ("SENT", "MOCK_SENT")
-            and (
-                l.get("reminder_id") == rid
-                or (l.get("order_id") == r.get("order_id") and l.get("sku_id") == r.get("sku_id") and l.get("phone_e164") == ph)
-            )
-            for l in prior_logs
-        )
-        if already_sent and not args.dry_run:
-            r["approval_status"] = "ALREADY_SENT_DEDUPED"
-            r["notes"] = f"Skipped duplicate send ({now_utc_str()})"
-            write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
-            results.append(f"DEDUP_SKIPPED:{rid}")
-            continue
-
-        payload = build_cloud_payload(r)
-        ts_now = now_utc_str()
-        if args.dry_run:
-            results.append(f"DRY_RUN_OK:{rid}:{payload['to']}:{payload['template']['name']}")
-            continue
-
-        if args.mock:
-            mock_id = f"wamid.MOCK_{rid}_{int(time.time())}"
-            r["approval_status"] = "MOCK_SENT"
-            r["meta_message_id"] = mock_id
-            r["notes"] = f"Mock sent at {ts_now}"
-            append_log(MOCK_LOG_CSV, {
-                "timestamp_utc": ts_now, "mode": "MOCK", "reminder_id": rid,
-                "order_id": r["order_id"], "phone_e164": ph,
-                "sku_id": r["sku_id"], "status": "MOCK_SENT", "meta_message_id": mock_id, "error": "",
-            })
-            write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
-            results.append(f"MOCK_SENT:{rid}:{mock_id}")
-            continue
-
-        res = request_with_retry(
+    try:
+        resp = request_with_retry(
             "POST",
-            f"{graph_url}/{phone_id}/messages",
-            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            f"{graph_base}/{phone_id}/messages",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json=payload,
             timeout=25,
-        ).json()
-        if "error" in res:
-            err_msg = res["error"].get("message", "unknown error")
-            r["approval_status"] = "FAILED"
-            r["notes"] = err_msg[:180]
-            append_log(LIVE_LOG_CSV, {
-                "timestamp_utc": ts_now, "mode": "LIVE", "reminder_id": rid,
-                "order_id": r["order_id"], "phone_e164": ph,
-                "sku_id": r["sku_id"], "status": "FAILED", "meta_message_id": "", "error": err_msg[:180],
-            })
-            write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
-            results.append(f"FAILED:{rid}:{err_msg}")
-        else:
-            wamid = (res.get("messages") or [{}])[0].get("id", "")
-            r["approval_status"] = "SENT"
-            r["meta_message_id"] = wamid
-            r["notes"] = f"Live sent at {ts_now}"
-            append_log(LIVE_LOG_CSV, {
-                "timestamp_utc": ts_now, "mode": "LIVE", "reminder_id": rid,
-                "order_id": r["order_id"], "phone_e164": ph,
-                "sku_id": r["sku_id"], "status": "SENT", "meta_message_id": wamid, "error": "",
-            })
-            write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
-            results.append(f"SENT:{rid}:{wamid}")
+            allow_post_retry=False,
+        )
+    except AmbiguousDeliveryError as exc:
+        log_entry["status"] = "UNKNOWN"
+        log_entry["error"] = str(exc)
+        upsert_log_row(live_log_csv, log_entry)
+        target["send_mode"] = "UNKNOWN_VERIFY_IN_META"
+        write_csv_rows(queue_csv, QUEUE_HEADERS, rows)
+        raise
 
-    if not args.dry_run:
-        render_html_preview()
-    print("[OK] Results:", " | ".join(results))
+    body = resp.json() if resp.content else {}
+    err_obj = body.get("error") or {}
+    err_code = err_obj.get("code")
+    if resp.status_code == 429 or err_code in RATE_LIMIT_META_CODES:
+        log_entry["status"] = "FAILED"
+        log_entry["error"] = f"RATE_LIMITED (HTTP {resp.status_code}, code={err_code}): {err_obj.get('message', '')}"
+        upsert_log_row(live_log_csv, log_entry)
+        raise RuntimeError(f"WhatsApp rate limit hit — stopping immediately: {log_entry['error']}")
+
+    if resp.status_code >= 400 or "error" in body:
+        log_entry["status"] = "FAILED"
+        log_entry["error"] = f"HTTP {resp.status_code}: {err_obj.get('message', str(body)[:200])}"
+        upsert_log_row(live_log_csv, log_entry)
+        target["send_mode"] = "FAILED"
+        write_csv_rows(queue_csv, QUEUE_HEADERS, rows)
+        raise RuntimeError(f"WhatsApp send failed for {reminder_id}: {log_entry['error']}")
+
+    msg_id = ((body.get("messages") or [{}])[0]).get("id", "")
+    log_entry["status"] = "SENT"
+    log_entry["meta_message_id"] = msg_id
+    upsert_log_row(live_log_csv, log_entry)
+    target["approval_status"] = "SENT"
+    target["send_mode"] = "LIVE_SENT"
+    target["meta_message_id"] = msg_id
+    write_csv_rows(queue_csv, QUEUE_HEADERS, rows)
+    return {"reminder_id": reminder_id, "status": "SENT", "meta_message_id": msg_id}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="WhatsApp Cloud API repurchase reminder engine.")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Hardened WhatsApp Repurchase Reminder CLI.")
     parser.add_argument(
         "--action",
         required=True,
-        choices=["verify", "list-rules", "set-rule", "plan-repurchase", "approve", "send-approved", "record-opt-out"],
+        choices=["plan", "preview", "record-opt-out", "send-approved"],
     )
-    parser.add_argument("--sku-id", default="")
-    parser.add_argument("--repurchase-days", type=int, default=None)
-    parser.add_argument("--template-name", default="")
-    parser.add_argument("--offer-hook", default="")
-    parser.add_argument("--enabled", default=None, choices=["true", "false"])
-    parser.add_argument("--country-code", default=None, help="Explicit country calling code digits (e.g. 91, 1, 44)")
+    parser.add_argument("--orders-csv", default="", help="Opted-in orders CSV with opt_in_source & opt_in_timestamp")
+    parser.add_argument("--as-of", default="", help="Reference date YYYY-MM-DD (default: today UTC)")
+    parser.add_argument("--reminder-id", default="", help="Single exact reminder ID (batch --all-pending removed)")
+    parser.add_argument("--content-hash", default="", help="12-char SHA-256 hash shown in preview/chat")
     parser.add_argument("--phone", default="", help="E.164 phone for --action record-opt-out")
-    parser.add_argument("--reason", default="STOP", help="Opt-out reason for --action record-opt-out")
-    parser.add_argument("--input-csv", default="brand/inputs/whatsapp/purchases_stub_sample.csv")
-    parser.add_argument("--as-of-date", default="", help="YYYY-MM-DD override for deterministic testing")
-    parser.add_argument("--sku-filter", default="")
-    parser.add_argument("--include-overdue", action="store_true")
-    parser.add_argument("--mode", default="live", choices=["live", "mock"], help="Dedup log mode for plan-repurchase")
-    parser.add_argument("--reminder-id", default="", help="Single or comma-separated reminder_id(s)")
-    parser.add_argument("--all-pending", action="store_true")
-    parser.add_argument("--confirm-live", action="store_true", help="Explicit human approval gate for live Meta Cloud API POST")
-    parser.add_argument("--dry-run", action="store_true", help="Validate payloads without sending or mutating queue")
-    parser.add_argument("--mock", action="store_true", help="Simulate delivery offline and log to whatsapp_mock_log.csv")
+    parser.add_argument("--reason", default="STOP", help="Opt-out reason")
+    parser.add_argument("--mock", action="store_true", help="Run offline mock send without hitting Meta Cloud API")
+    parser.add_argument("--confirm-live", action="store_true", help="Required flag for live send-approved")
     args = parser.parse_args()
 
-    env = load_env()
-    if args.action == "verify":
-        action_verify(env)
-    elif args.action == "list-rules":
-        action_list_rules()
-    elif args.action == "set-rule":
-        action_set_rule(args)
-    elif args.action == "record-opt-out":
+    if args.action == "record-opt-out":
         action_record_opt_out(args.phone, args.reason)
-    elif args.action == "plan-repurchase":
-        action_plan_repurchase(args, env)
-    elif args.action == "approve":
-        action_approve(args)
-    elif args.action == "send-approved":
-        action_send_approved(args, env)
+        return 0
+
+    if args.action == "plan":
+        if not args.orders_csv:
+            raise ValueError("--orders-csv is required for --action plan.")
+        planned, skipped = plan_due_reminders(args.orders_csv, args.as_of)
+        write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, planned)
+        build_html_preview()
+        print(json.dumps({"planned": len(planned), "skipped": len(skipped), "queue_csv": QUEUE_CSV, "skipped_csv": SKIPPED_CSV if skipped else None}, indent=2))
+        return 0
+
+    if args.action == "preview":
+        build_html_preview()
+        rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
+        for r in rows:
+            print(f"- {r['reminder_id']} | hash={r['content_hash']} | +{r['phone_e164']} | {r['product_name']}")
+        return 0
+
+    if args.action == "send-approved":
+        if not args.reminder_id or "," in args.reminder_id:
+            raise ValueError("Pass exactly ONE --reminder-id <ID> (bulk --all-pending is disabled for safety).")
+        if not args.mock and not args.confirm_live:
+            raise PermissionError("Refusing live send: pass --confirm-live --content-hash <HASH> or use --mock.")
+        res = send_single_reminder(args.reminder_id, content_hash=args.content_hash, mock_mode=args.mock)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

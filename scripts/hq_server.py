@@ -142,21 +142,18 @@ class HQHandler(BaseHTTPRequestHandler):
         }
         ops.append_feedback_record(rec)
         if rec["action"] == "Approve":
-            if work_item:
-                VERIFIED_HUMAN_APPROVALS.add(work_item)
+            # Single exact item approval only — NEVER split pin_ref on commas
             if rec["approval_id"]:
                 VERIFIED_HUMAN_APPROVALS.add(rec["approval_id"])
-            if rec["pin_ref"]:
-                for tok in rec["pin_ref"].split(","):
-                    if tok.strip():
-                        VERIFIED_HUMAN_APPROVALS.add(tok.strip())
+            elif work_item:
+                VERIFIED_HUMAN_APPROVALS.add(work_item)
         build_hq.HQ_HTML.write_text(build_hq.build_html(), encoding="utf-8")
         self._send_json(200, {"ok": True, "queued": rec})
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Brand Marketing Studio Interactive HQ Server")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 

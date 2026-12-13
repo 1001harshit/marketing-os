@@ -11,10 +11,14 @@ import argparse
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import paths as studio_paths  # noqa: E402
 
 
 def capture_mobile_screenshot(target: str, out_png: Path) -> Dict[str, Any]:
@@ -36,8 +40,8 @@ def capture_mobile_screenshot(target: str, out_png: Path) -> Dict[str, Any]:
 
 
 def build_offline_cro_summary() -> Dict[str, Any]:
-    products_path = ROOT / "brand" / "products.json"
-    audit_path = ROOT / "outputs" / "shopify" / "shopify_store_audit.md"
+    products_path = studio_paths.PRODUCTS_JSON
+    audit_path = studio_paths.SHOPIFY_AUDIT_MD
     recs: List[str] = []
     pricing_bugs = 0
     if products_path.exists():

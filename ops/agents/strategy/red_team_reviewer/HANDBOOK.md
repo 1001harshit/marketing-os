@@ -24,3 +24,8 @@ Eliminate groupthink, weak assumptions, and wasted ad spend by running an unspar
 
 ## 5. Hard Guardrails
 - Never read creators' `thinking.md`. Never rewrite the full strategy plan yourself — diagnose sharp risks and hand back cleanly.
+
+
+## Unit-Economics Challenge (`brand/products.json`)
+- Stress-test every proposed paid budget against Break-Even ROAS, RTO-adjusted Net ROAS, and Target CPA.
+- Reject any plan that scales spend when unit economics are unconfigured or Net ROAS is below break-even.

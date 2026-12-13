@@ -16,7 +16,7 @@ This studio connects to **6 external marketing platforms** via local Docker-isol
 |---|---|---|---|---|
 | **1** | **Meta Ads & Graph API + Hosted MCP Proxy** | PAUSED campaign staging (`CTWA`/`LC`/`PC`/`VC`/`RC`), Product Sets, IG/FB organic queues & drafts, read-only analytics | Graph API v21.0 + Local Stdio MCP Server (`scripts/meta_mcp_server.py`) proxying `https://mcp.facebook.com/ads` | `scripts/meta_mcp_server.py`, `scripts/meta_verify_and_discover.py`, `scripts/meta_ads_campaign_builder.py`, `scripts/meta_catalog_manager.py`, `scripts/meta_organic_scheduler.py`, `scripts/meta_analytics.py`, `scripts/meta_ad_account_analytics.py` |
 | **2** | **Shopify Admin API (REST + GraphQL + ShopifyQL)** | Non-PII store & funnel audits, cart-threshold drop-off comparisons, catalog sync to `brand/products.json`, CDN file uploads | Admin REST & GraphQL (`2025-10`) via Client Credentials OAuth (`SHOPIFY_CLIENT_ID`/`SECRET`) or static token (`SHOPIFY_ADMIN_TOKEN`) | `scripts/shopify_connector.py` |
-| **3** | **WhatsApp Cloud API (`v21.0`)** | Per-SKU repurchase cadence rules, opt-in reminder staging (`PREVIEW` / `--mock`), approved template messaging | Graph API `/{WHATSAPP_PHONE_NUMBER_ID}/messages` | `scripts/whatsapp_repurchase.py`, `brand/whatsapp_repurchase_rules.json` |
+| **3** | **WhatsApp Cloud API (`META_GRAPH_VERSION`, default `v22.0`)** | Per-SKU repurchase cadence rules, opt-in reminder staging (`PREVIEW` / `--mock`), approved template messaging | Graph API `/{WHATSAPP_PHONE_NUMBER_ID}/messages` | `scripts/whatsapp_repurchase.py`, `brand/whatsapp_repurchase_rules.json` |
 | **4** | **Apify Trend Scraper** | Scrape Instagram Reels/hashtags/profiles & compute Viral Outlier Multiples (`views / median`) | Apify REST Sync API + browser fallback | `.agents/skills/trend-hook-extractor/scripts/trend_scraper.py`, `hook_and_beat_scorer.py` |
 | **5** | **Canva MCP** | Create full-bleed designs, sync cutouts/brand kits, resize social formats, manage folders | Official Hosted Canva MCP (`https://mcp.canva.com/mcp`) via client OAuth | `brand/canva.json`, `brand/DESIGN.md` |
 | **6** | **Google Drive MCP (Read-Only)** | Browse & inspect shared brand packaging proofs, raw shoots, and briefs without mutating Drive folders | Google Drive MCP / plugin integration (read-only rule enforced by studio guardrails) | Stored locally after inspection in `brand/assets/` |
@@ -42,7 +42,7 @@ Copy `.env.example` to `.env` and fill in only the connectors you use:
 - `FB_PAGE_ID` — Facebook Page ID (auto-discovered by `scripts/meta_verify_and_discover.py`)
 - `FB_PAGE_ACCESS_TOKEN` *(optional)* — Explicit Page token override in `meta_organic_scheduler.py` (auto-fetched from `/me/accounts` if omitted)
 - `IG_USER_ID` — Instagram Business Account ID
-- `META_AD_ACCOUNT_ID` — Ad Account ID with `act_` prefix (e.g., `act_1234567890`)
+- `META_AD_ACCOUNT_ID` — Ad Account ID with `act_` prefix (e.g., `act_<YOUR_AD_ACCOUNT_ID>`)
 - `META_PIXEL_ID` — Meta Pixel / Dataset ID for `PC` conversion campaigns & exclusions
 - `META_CATALOG_ID` — Shopify-synced Meta Commerce Catalog ID for `catalog_mode` / Product Sets
 

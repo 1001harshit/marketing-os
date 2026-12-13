@@ -8,7 +8,7 @@ IMAGE_ASPECTS: Dict[str, Tuple[int, int]] = {
     "4:5": (1080, 1350),
     "1:1": (1080, 1080),
     "9:16": (1080, 1920),
-    "1.91:1": (1080, 566),
+    "1.91:1": (1200, 628),
 }
 
 VIDEO_ASPECTS: Dict[str, Tuple[int, int]] = {

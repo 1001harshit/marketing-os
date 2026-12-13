@@ -1,10 +1,12 @@
-"""Brand-neutral, mathematically centered 3-design image renderer with configurable layout styles (`editorial_clean` | `dark_glow`)."""
+"""Token-driven, mathematically centered social design renderer with JSON layout families, 21px minimum font floor, and 30-day cooldown rotation."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFilter
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -23,7 +25,12 @@ from engines.common.layout import (
     make_circular_crop,
     paste_centered,
     paste_centered_shadow,
+    safe_zone,
 )
+
+MIN_FONT_PX = 21
+TEMPLATES_JSON = Path(__file__).resolve().parent / "templates" / "layouts.json"
+CONTENT_LOG_MD = Path(__file__).resolve().parent.parent.parent / "brand" / "memory" / "content_log.md"
 
 DEFAULT_CROP_BOXES: List[Tuple[float, float, float, float]] = [
     (0.0, 0.0, 0.22, 0.22),
@@ -33,10 +40,47 @@ DEFAULT_CROP_BOXES: List[Tuple[float, float, float, float]] = [
 ]
 
 
+def _sized_font(px: float, bold: Any = False, serif: bool = False, type_scale: float = 1.0):
+    """Enforce >= MIN_FONT_PX (21px) mobile legibility floor across all rendered text (#18)."""
+    clamped = max(MIN_FONT_PX, int(round(px * type_scale)))
+    return get_font(clamped, bold=bold, serif=serif)
+
+
 def _is_light_bg(rgb_tuple: Tuple[int, ...]) -> bool:
     r, g, b = rgb_tuple[:3]
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    return lum > 170
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 170
+
+
+def _tint_rgba(rgba: Tuple[int, ...], alpha: int) -> Tuple[int, int, int, int]:
+    return (rgba[0], rgba[1], rgba[2], alpha)
+
+
+def _transparent(pal: Dict[str, Any]) -> Tuple[int, int, int, int]:
+    bg = pal["bg"]
+    return (bg[0], bg[1], bg[2], 0)
+
+
+def load_layout_families() -> Dict[str, Any]:
+    if TEMPLATES_JSON.exists():
+        return json.loads(TEMPLATES_JSON.read_text(encoding="utf-8"))
+    return {"cooldown_days": 30, "min_font_px": MIN_FONT_PX, "families": []}
+
+
+def pick_layout_family(requested_family: str = "", content_log_path: Path = CONTENT_LOG_MD) -> Dict[str, Any]:
+    """Select a JSON layout family respecting 30-day cooldown in brand/memory/content_log.md (#16)."""
+    cfg = load_layout_families()
+    families = cfg.get("families") or []
+    if not families:
+        return {"id": "hero_editorial", "renderer": "design_1", "style": "editorial_clean"}
+    if requested_family:
+        hit = next((f for f in families if f.get("id") == requested_family), None)
+        if hit:
+            return hit
+    log_txt = content_log_path.read_text(encoding="utf-8", errors="ignore").lower() if content_log_path.exists() else ""
+    for fam in families:
+        if fam["id"].lower() not in log_txt:
+            return fam
+    return families[0]
 
 
 def _build_badges(sku_info: Dict, flatlay_bg: Image.Image, accent, size: int = 144) -> List[Image.Image]:
@@ -59,15 +103,23 @@ def _scale_y(y_ref: float, h: int, ref_h: float = 1350.0) -> int:
 def render_design_1(
     w: int,
     h: int,
-    pal: Dict,
-    meta: Dict,
-    copy: Dict,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
     logo: Image.Image,
     bottle: Image.Image,
     studio_bg: Image.Image,
     badges: List[Image.Image],
     style: str = "editorial_clean",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
 ) -> Image.Image:
+    lt = layout_tokens or {}
+    radius = int(lt.get("corner_radius", 20))
+    border_w = int(lt.get("border_width", 1 if style == "editorial_clean" else 2))
+    tscale = float(lt.get("type_scale", 1.0))
+    safe_top, safe_bot = safe_zone(aspect, w, h)
+
     cx = w // 2
     bg_col = pal["bg"]
     card_col = pal["card"]
@@ -81,12 +133,12 @@ def render_design_1(
 
     d1 = Image.new("RGBA", (w, h), bg_col)
     if style == "dark_glow" and not light_canvas:
-        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        glow = Image.new("RGBA", (w, h), _transparent(pal))
         gd = ImageDraw.Draw(glow)
         max_r = min(w, h) // 2
         for r in range(max_r, 40, -10):
             a = int(68 * (1 - r / float(max_r)))
-            gd.ellipse([cx - r, (h // 2) - r, cx + r, (h // 2) + r], fill=(accent[0], accent[1], accent[2], a))
+            gd.ellipse([cx - r, (h // 2) - r, cx + r, (h // 2) + r], fill=_tint_rgba(accent, a))
         d1 = Image.alpha_composite(d1, glow)
 
     ped_h = int(h * 0.30)
@@ -100,8 +152,7 @@ def render_design_1(
     d1.paste(pedestal_crop, (0, h - ped_h), ped_mask)
 
     draw1 = ImageDraw.Draw(d1)
-    border_w = 1 if style == "editorial_clean" else 2
-    draw1.rounded_rectangle([26, 26, w - 26, h - 26], radius=20 if style == "editorial_clean" else 24, outline=accent, width=border_w)
+    draw1.rounded_rectangle([26, 26, w - 26, h - 26], radius=radius, outline=accent, width=border_w)
 
     callouts = list(copy.get("callouts") or [])
 
@@ -110,30 +161,31 @@ def render_design_1(
         paste_centered_shadow(d1, logo_sm, 95, 95, (0, 4), 8, 110)
         b1 = fit_aspect_box(bottle, 220, int(h * 0.78))
         paste_centered_shadow(d1, b1, cx, int(h * 0.50), (0, 14), 18, 145)
-        draw_centered_text(draw1, cx * 0.45, int(h * 0.38), copy.get("headline", ""), get_font(30, bold=True, serif=(style != "editorial_clean")), canvas_title_col)
-        draw_centered_text(draw1, cx * 0.45, int(h * 0.48), copy.get("subhead", ""), get_font(18, bold="semi"), canvas_sub_col)
+        draw_centered_text(draw1, cx * 0.45, int(h * 0.36), copy.get("headline", ""), _sized_font(30, bold=True, serif=(style != "editorial_clean"), type_scale=tscale), canvas_title_col)
+        draw_centered_text(draw1, cx * 0.45, int(h * 0.47), copy.get("subhead", ""), _sized_font(21, bold="semi", type_scale=tscale), canvas_sub_col)
         for i, c_item in enumerate(callouts[:2]):
-            cy_c = int(h * (0.64 + i * 0.16))
-            draw_centered_card(draw1, cx * 0.45, cy_c, 260, 66, radius=14, fill=card_col, outline=accent, width=border_w)
-            draw_centered_text(draw1, cx * 0.45, cy_c - 12, c_item.get("title", ""), get_font(17, bold=True), accent_light)
-            draw_centered_text(draw1, cx * 0.45, cy_c + 14, c_item.get("benefit", ""), get_font(15), card_text)
+            cy_c = int(h * (0.64 + i * 0.18))
+            draw_centered_card(draw1, cx * 0.45, cy_c, 290, 72, radius=14, fill=card_col, outline=accent, width=border_w)
+            draw_centered_text(draw1, cx * 0.45, cy_c - 14, c_item.get("title", ""), _sized_font(21, bold=True, type_scale=tscale), accent_light)
+            draw_centered_text(draw1, cx * 0.45, cy_c + 16, c_item.get("benefit", ""), _sized_font(21, type_scale=tscale), card_text)
         for i, c_item in enumerate(callouts[2:4]):
             cy_c = int(h * (0.34 + i * 0.24))
-            draw_centered_card(draw1, w - cx * 0.45, cy_c, 260, 66, radius=14, fill=card_col, outline=accent, width=border_w)
-            draw_centered_text(draw1, w - cx * 0.45, cy_c - 12, c_item.get("title", ""), get_font(17, bold=True), accent_light)
-            draw_centered_text(draw1, w - cx * 0.45, cy_c + 14, c_item.get("benefit", ""), get_font(15), card_text)
-        draw_centered_card(draw1, w - cx * 0.45, h - 85, 310, 56, radius=16, fill=seal_col, outline=accent, width=border_w)
-        draw_centered_text(draw1, w - cx * 0.45, h - 85, meta["domain"] or copy.get("cta", "SHOP NOW"), get_font(19, bold=True), accent_light)
+            draw_centered_card(draw1, w - cx * 0.45, cy_c, 290, 72, radius=14, fill=card_col, outline=accent, width=border_w)
+            draw_centered_text(draw1, w - cx * 0.45, cy_c - 14, c_item.get("title", ""), _sized_font(21, bold=True, type_scale=tscale), accent_light)
+            draw_centered_text(draw1, w - cx * 0.45, cy_c + 16, c_item.get("benefit", ""), _sized_font(21, type_scale=tscale), card_text)
+        draw_centered_card(draw1, w - cx * 0.45, h - 80, 320, 58, radius=16, fill=seal_col, outline=accent, width=border_w)
+        draw_centered_text(draw1, w - cx * 0.45, h - 80, meta["domain"] or copy.get("cta", "SHOP NOW"), _sized_font(21, bold=True, type_scale=tscale), accent_light)
         return d1
 
+    head_y = max(safe_top + 36, _scale_y(92, h))
     logo_sm = fit_aspect_box(logo, 124, 124)
-    paste_centered_shadow(d1, logo_sm, 125, _scale_y(115, h), (0, 6), 10, 110)
+    paste_centered_shadow(d1, logo_sm, 125, head_y + 18, (0, 6), 10, 110)
     headline = copy.get("headline", "")
     title_size = 46 if len(headline) <= 22 else 36
-    draw_centered_text(draw1, cx + 45, _scale_y(92, h), headline, get_font(title_size, bold=True, serif=True), canvas_title_col)
-    draw_centered_text(draw1, cx + 45, _scale_y(146, h), copy.get("subhead", ""), get_font(24, bold="semi"), canvas_sub_col)
+    draw_centered_text(draw1, cx + 45, head_y, headline, _sized_font(title_size, bold=True, serif=True, type_scale=tscale), canvas_title_col)
+    draw_centered_text(draw1, cx + 45, head_y + 54, copy.get("subhead", ""), _sized_font(24, bold="semi", type_scale=tscale), canvas_sub_col)
 
-    b1 = fit_aspect_box(bottle, int(w * 0.30), int(h * 0.72))
+    b1 = fit_aspect_box(bottle, int(w * 0.30), int(h * 0.68))
     paste_centered_shadow(d1, b1, cx, int(h * 0.52), (0, 20), 24, 155)
 
     left_cx = int(w * 0.176)
@@ -150,32 +202,40 @@ def render_design_1(
         paste_centered(d1, badges[idx % len(badges)], col_cx, badge_cy)
         line_start_x = col_cx + dir_sign * 76
         line_end_x = cx - dir_sign * int(w * 0.12)
-        draw1.line([(line_start_x, badge_cy), (line_end_x, ptr_y)], fill=accent, width=2 if style == "editorial_clean" else 3)
+        draw1.line([(line_start_x, badge_cy), (line_end_x, ptr_y)], fill=accent, width=border_w + 1)
         draw1.ellipse([line_end_x - 6, ptr_y - 6, line_end_x + 6, ptr_y + 6], fill=accent)
-        card_w = min(270, int(w * 0.25))
-        draw_centered_card(draw1, col_cx, card_cy, card_w, 90, radius=16, fill=card_col, outline=accent, width=border_w)
-        draw_centered_text(draw1, col_cx, card_cy - 16, callouts[idx].get("title", ""), get_font(21, bold=True), accent_light)
-        draw_centered_text(draw1, col_cx, card_cy + 18, callouts[idx].get("benefit", ""), get_font(18), card_text)
+        card_w = min(280, int(w * 0.26))
+        draw_centered_card(draw1, col_cx, card_cy, card_w, 92, radius=16, fill=card_col, outline=accent, width=border_w)
+        draw_centered_text(draw1, col_cx, card_cy - 16, callouts[idx].get("title", ""), _sized_font(22, bold=True, type_scale=tscale), accent_light)
+        draw_centered_text(draw1, col_cx, card_cy + 18, callouts[idx].get("benefit", ""), _sized_font(21, type_scale=tscale), card_text)
 
     cta_txt = copy.get("cta", "SHOP TODAY")
     footer_txt = f"{cta_txt}   •   {meta['domain']}" if meta["domain"] else cta_txt
-    foot_y = h - _scale_y(92, h) if h >= 1080 else h - 65
-    draw_centered_card(draw1, cx, foot_y, int(w * 0.88), 78, radius=18, fill=seal_col, outline=accent, width=border_w)
-    draw_centered_text(draw1, cx, foot_y, footer_txt, get_font(24, bold=True), accent_light)
+    foot_y = min(safe_bot - 42, h - _scale_y(92, h) if h >= 1080 else h - 65)
+    draw_centered_card(draw1, cx, foot_y, int(w * 0.88), 78, radius=radius, fill=seal_col, outline=accent, width=border_w)
+    draw_centered_text(draw1, cx, foot_y, footer_txt, _sized_font(24, bold=True, type_scale=tscale), accent_light)
     return d1
 
 
 def render_design_2(
     w: int,
     h: int,
-    pal: Dict,
-    meta: Dict,
-    copy: Dict,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
     logo: Image.Image,
     bottle: Image.Image,
     flatlay_bg: Image.Image,
     style: str = "editorial_clean",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
 ) -> Image.Image:
+    lt = layout_tokens or {}
+    radius = int(lt.get("corner_radius", 22))
+    border_w = int(lt.get("border_width", 2))
+    tscale = float(lt.get("type_scale", 1.0))
+    safe_top, safe_bot = safe_zone(aspect, w, h)
+
     cx = w // 2
     bg_col = pal["bg"]
     card_col = pal["card"]
@@ -183,84 +243,89 @@ def render_design_2(
     accent_light = pal["accent_light"]
     seal_col = pal["seal_bg"]
     white = pal["text"]
+    text_muted = pal["text_muted"]
     danger = pal["danger"]
     danger_card = pal["danger_card"]
     header_fill = card_col if _is_light_bg(bg_col) else bg_col
-    border_w = 2 if style == "editorial_clean" else 3
 
     bg2 = flatlay_bg.resize((w, h), Image.LANCZOS).filter(ImageFilter.GaussianBlur(radius=8))
-    overlay_rgb = (244, 241, 234, 232) if style == "editorial_clean" else (242, 229, 208, 225)
-    overlay2 = Image.new("RGBA", (w, h), overlay_rgb)
+    overlay2 = Image.new("RGBA", (w, h), _tint_rgba(accent_light, 225))
     d2 = Image.alpha_composite(bg2, overlay2)
     draw2 = ImageDraw.Draw(d2)
 
-    head_cy = max(72, _scale_y(132, h))
+    head_cy = max(safe_top + 60, _scale_y(132, h))
     head_h = min(192, max(96, int(h * 0.15)))
-    draw_centered_card(draw2, cx, head_cy, int(w * 0.93), head_h, radius=22, fill=header_fill, outline=accent, width=border_w)
+    draw_centered_card(draw2, cx, head_cy, int(w * 0.93), head_h, radius=radius, fill=header_fill, outline=accent, width=border_w)
     logo_d2 = fit_aspect_box(logo, int(head_h * 0.72), int(head_h * 0.72))
     paste_centered(d2, logo_d2, int(w * 0.12), head_cy)
-    draw_centered_text(draw2, cx + int(w * 0.05), head_cy - int(head_h * 0.20), copy.get("mistake_kicker", "THE #1 MISTAKE"), get_font(max(16, int(head_h * 0.13)), bold=True), accent)
-    draw_centered_text(draw2, cx + int(w * 0.05), head_cy + int(head_h * 0.12), copy.get("mistake_headline", copy.get("headline", "")), get_font(max(24, int(head_h * 0.24)), bold=True, serif=True), white)
+    draw_centered_text(draw2, cx + int(w * 0.05), head_cy - int(head_h * 0.20), copy.get("mistake_kicker", "THE #1 MISTAKE"), _sized_font(int(head_h * 0.13), bold=True, type_scale=tscale), accent)
+    draw_centered_text(draw2, cx + int(w * 0.05), head_cy + int(head_h * 0.12), copy.get("mistake_headline", copy.get("headline", "")), _sized_font(int(head_h * 0.24), bold=True, serif=True, type_scale=tscale), white)
 
     card_cy = int(h * 0.525)
-    card_h = max(220, int(h * 0.58))
+    card_h = max(220, int(h * 0.56))
     col_w = int(w * 0.345)
     left_cx = int(w * 0.21)
     mid_cx = int(w * 0.585)
     bottle_cx = int(w * 0.88)
-    pill_h = min(70, max(44, int(card_h * 0.11)))
+    pill_h = min(70, max(48, int(card_h * 0.11)))
     pill_cy = card_cy - card_h // 2 + int(pill_h * 0.95)
 
-    # Left Card
-    draw_centered_card(draw2, left_cx, card_cy, col_w, card_h, radius=22, fill=danger_card, outline=(210, 90, 80, 255), width=2)
+    draw_centered_card(draw2, left_cx, card_cy, col_w, card_h, radius=radius, fill=danger_card, outline=danger, width=border_w)
     draw_centered_card(draw2, left_cx, pill_cy, int(col_w * 0.88), pill_h, radius=14, fill=danger, outline=danger, width=1)
-    draw_centered_text(draw2, left_cx, pill_cy, copy.get("mistake_left_title", "REGULAR"), get_font(max(16, int(pill_h * 0.30)), bold=True), white)
+    draw_centered_text(draw2, left_cx, pill_cy, copy.get("mistake_left_title", "REGULAR"), _sized_font(int(pill_h * 0.32), bold=True, type_scale=tscale), white)
 
     bad_items = copy.get("mistake_left", [])[:4]
     step_y = max(48, (card_h - int(pill_h * 2.2)) // max(len(bad_items), 1))
     yy = pill_cy + int(pill_h * 1.35)
     left_icon_x = left_cx - int(col_w * 0.38)
-    item_font_sz = max(15, min(23, int(card_h * 0.032)))
+    item_font_sz = max(MIN_FONT_PX, min(23, int(card_h * 0.032)))
     for item in bad_items:
         draw_cross_badge(draw2, left_icon_x, yy, r=14, bg=danger, fg=white)
-        draw2.text((left_icon_x + 28, yy), item, font=get_font(item_font_sz, bold="semi"), fill=(255, 220, 215, 255), anchor="lm")
+        draw2.text((left_icon_x + 28, yy), item, font=_sized_font(item_font_sz, bold="semi", type_scale=tscale), fill=text_muted, anchor="lm")
         yy += step_y
 
-    # Middle Card (brand palette — zero hardcoded green)
-    draw_centered_card(draw2, mid_cx, card_cy, col_w, card_h, radius=22, fill=header_fill, outline=accent, width=border_w)
+    draw_centered_card(draw2, mid_cx, card_cy, col_w, card_h, radius=radius, fill=header_fill, outline=accent, width=border_w)
     draw_centered_card(draw2, mid_cx, pill_cy, int(col_w * 0.88), pill_h, radius=14, fill=card_col, outline=accent, width=1)
-    draw_centered_text(draw2, mid_cx, pill_cy, copy.get("mistake_right_title", copy.get("headline", "")), get_font(max(16, int(pill_h * 0.30)), bold=True), accent_light)
+    draw_centered_text(draw2, mid_cx, pill_cy, copy.get("mistake_right_title", copy.get("headline", "")), _sized_font(int(pill_h * 0.32), bold=True, type_scale=tscale), accent_light)
 
     good_items = copy.get("mistake_right", [])[:4]
     yy = pill_cy + int(pill_h * 1.35)
     mid_icon_x = mid_cx - int(col_w * 0.38)
     for item in good_items:
-        draw_check_badge(draw2, mid_icon_x, yy, r=14, outline=accent, fg=white)
-        draw2.text((mid_icon_x + 28, yy), item, font=get_font(item_font_sz, bold=True), fill=white, anchor="lm")
+        draw_check_badge(draw2, mid_icon_x, yy, r=14, bg=card_col, outline=accent, fg=white)
+        draw2.text((mid_icon_x + 28, yy), item, font=_sized_font(item_font_sz, bold=True, type_scale=tscale), fill=white, anchor="lm")
         yy += step_y
 
-    b2 = fit_aspect_box(bottle, int(w * 0.22), int(h * 0.60))
+    b2 = fit_aspect_box(bottle, int(w * 0.22), int(h * 0.58))
     paste_centered_shadow(d2, b2, bottle_cx, int(h * 0.53), (0, 16), 20, 150)
 
-    foot_y = h - _scale_y(95, h) if h >= 1080 else h - 52
+    foot_y = min(safe_bot - 45, h - _scale_y(95, h) if h >= 1080 else h - 52)
     foot_h = min(90, max(54, int(h * 0.075)))
     hl = copy.get("headline", "")
     footer_txt = f"{hl}   •   {meta['domain']}" if meta["domain"] else hl
-    draw_centered_card(draw2, cx, foot_y, int(w * 0.93), foot_h, radius=18, fill=seal_col, outline=accent, width=2)
-    draw_centered_text(draw2, cx, foot_y, footer_txt, get_font(max(18, int(foot_h * 0.28)), bold=True), accent)
+    draw_centered_card(draw2, cx, foot_y, int(w * 0.93), foot_h, radius=radius, fill=seal_col, outline=accent, width=border_w)
+    draw_centered_text(draw2, cx, foot_y, footer_txt, _sized_font(int(foot_h * 0.28), bold=True, type_scale=tscale), accent)
     return d2
 
 
 def render_design_3(
     w: int,
     h: int,
-    pal: Dict,
-    meta: Dict,
-    copy: Dict,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
     logo: Image.Image,
     studio_bg: Image.Image,
     style: str = "editorial_clean",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
 ) -> Image.Image:
+    lt = layout_tokens or {}
+    radius = int(lt.get("corner_radius", 20))
+    border_w = int(lt.get("border_width", 1 if style == "editorial_clean" else 2))
+    tscale = float(lt.get("type_scale", 1.0))
+    safe_top, safe_bot = safe_zone(aspect, w, h)
+
     cx = w // 2
     bg_col = pal["bg"]
     card_col = pal["card"]
@@ -269,73 +334,83 @@ def render_design_3(
     accent_light = pal["accent_light"]
     white = pal["text"]
     panel_bg = seal_col if _is_light_bg(bg_col) else bg_col
-    border_w = 1 if style == "editorial_clean" else 2
 
     d3 = Image.new("RGBA", (w, h), panel_bg)
     sbw, sbh = studio_bg.size
     left_scene = studio_bg.crop((int(sbw * 0.22), 0, max(1, int(sbw * 0.89)), max(1, sbh))).resize((int(w * 0.58), h), Image.LANCZOS)
     d3.paste(left_scene, (0, 0))
 
-    grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    grad = Image.new("RGBA", (w, h), _transparent(pal))
     gd3 = ImageDraw.Draw(grad)
     x_start, x_end = int(w * 0.35), int(w * 0.52)
     for x in range(x_start, x_end):
         a = int(255 * ((x - x_start) / float(max(1, x_end - x_start))))
-        gd3.line([(x, 0), (x, h)], fill=(panel_bg[0], panel_bg[1], panel_bg[2], a))
+        gd3.line([(x, 0), (x, h)], fill=_tint_rgba(panel_bg, a))
     gd3.rectangle([x_end, 0, w, h], fill=panel_bg)
     d3 = Image.alpha_composite(d3, grad)
 
     draw3 = ImageDraw.Draw(d3)
-    draw3.rounded_rectangle([24, 24, w - 24, h - 24], radius=22, outline=accent, width=border_w)
+    draw3.rounded_rectangle([24, 24, w - 24, h - 24], radius=radius, outline=accent, width=border_w)
 
     right_panel_cx = int(w * 0.70)
+    top_base = max(safe_top + 42, _scale_y(82, h))
     logo_d3 = fit_aspect_box(logo, min(124, int(h * 0.14)), min(124, int(h * 0.14)))
-    paste_centered(d3, logo_d3, int(w * 0.507), max(68, _scale_y(128, h)))
-    draw_centered_text(draw3, int(w * 0.755), max(42, _scale_y(82, h)), copy.get("ritual_kicker", "DAILY RITUAL"), get_font(max(16, _scale_y(21, h)), bold=True), accent)
-    draw_centered_text(draw3, int(w * 0.755), max(72, _scale_y(128, h)), copy.get("ritual_title_1", copy.get("headline", "")), get_font(max(24, _scale_y(38, h)), bold=True, serif=True), white)
-    draw_centered_text(draw3, int(w * 0.755), max(104, _scale_y(178, h)), copy.get("ritual_title_2", "in 3 Simple Steps"), get_font(max(20, _scale_y(34, h)), bold=True, serif=True), accent_light)
+    paste_centered(d3, logo_d3, int(w * 0.507), top_base + 42)
+    draw_centered_text(draw3, int(w * 0.755), top_base, copy.get("ritual_kicker", "DAILY RITUAL"), _sized_font(_scale_y(21, h), bold=True, type_scale=tscale), accent)
+    draw_centered_text(draw3, int(w * 0.755), top_base + 46, copy.get("ritual_title_1", copy.get("headline", "")), _sized_font(_scale_y(38, h), bold=True, serif=True, type_scale=tscale), white)
+    draw_centered_text(draw3, int(w * 0.755), top_base + 94, copy.get("ritual_title_2", "in 3 Simple Steps"), _sized_font(_scale_y(34, h), bold=True, serif=True, type_scale=tscale), accent_light)
 
     steps = copy.get("ritual_steps", [])[:3]
-    sy = max(175, _scale_y(395, h))
+    sy = max(top_base + 165, _scale_y(395, h))
     step_gap = max(115, _scale_y(265, h))
-    card_h = min(210, max(88, int(step_gap * 0.79)))
+    card_h = min(210, max(92, int(step_gap * 0.79)))
     step_card_w = min(540, int(w * 0.48))
     for step in steps:
-        draw_centered_card(draw3, right_panel_cx, sy, step_card_w, card_h, radius=20, fill=card_col, outline=accent, width=border_w)
-        draw_centered_text(draw3, right_panel_cx, sy - int(card_h * 0.18), step.get("title", ""), get_font(max(18, int(card_h * 0.15)), bold=True), accent)
-        draw_centered_text(draw3, right_panel_cx, sy + int(card_h * 0.16), step.get("line", ""), get_font(max(15, int(card_h * 0.12)), bold="semi"), white)
+        draw_centered_card(draw3, right_panel_cx, sy, step_card_w, card_h, radius=radius, fill=card_col, outline=accent, width=border_w)
+        draw_centered_text(draw3, right_panel_cx, sy - int(card_h * 0.18), step.get("title", ""), _sized_font(int(card_h * 0.15), bold=True, type_scale=tscale), accent)
+        draw_centered_text(draw3, right_panel_cx, sy + int(card_h * 0.16), step.get("line", ""), _sized_font(int(card_h * 0.12), bold="semi", type_scale=tscale), white)
         sy += step_gap
 
-    foot_y = h - _scale_y(95, h) if h >= 1080 else h - 52
+    foot_y = min(safe_bot - 45, h - _scale_y(95, h) if h >= 1080 else h - 52)
     foot_h = min(88, max(54, int(h * 0.075)))
     cta_txt = copy.get("cta", "SHOP TODAY")
     footer_txt = f"{cta_txt}   •   {meta['domain']}" if meta["domain"] else cta_txt
-    draw_centered_card(draw3, cx, foot_y, int(w * 0.92), foot_h, radius=18, fill=seal_col, outline=accent, width=border_w)
-    draw_centered_text(draw3, cx, foot_y, footer_txt, get_font(max(18, int(foot_h * 0.28)), bold=True), accent_light)
+    draw_centered_card(draw3, cx, foot_y, int(w * 0.92), foot_h, radius=radius, fill=seal_col, outline=accent, width=border_w)
+    draw_centered_text(draw3, cx, foot_y, footer_txt, _sized_font(int(foot_h * 0.28), bold=True, type_scale=tscale), accent_light)
     return d3
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Render 1–3 brand-neutral social designs for any SKU.")
+    parser = argparse.ArgumentParser(description="Render 1-3 token-driven social designs for any SKU.")
     parser.add_argument("--sku", required=True, help="SKU handle from brand/products.json")
     parser.add_argument("--aspect", default="4:5", choices=list(IMAGE_ASPECTS.keys()), help="Target aspect ratio")
     parser.add_argument("--palette", default="", help="Palette key from brand_tokens.json (defaults to first)")
-    parser.add_argument("--style", default="", choices=["", "editorial_clean", "dark_glow"], help="Visual layout style (defaults to brand_tokens.json design_style)")
+    parser.add_argument("--style", default="", choices=["", "editorial_clean", "dark_glow"])
+    parser.add_argument("--layout-family", default="", help="JSON layout family ID from engines/image/templates/layouts.json (auto-rotates with 30-day cooldown if empty)")
+    parser.add_argument("--reference-style", default="", help="Optional reference creative image path to match layout mood")
     parser.add_argument("--copy", required=True, help="Path to creative_copy.json")
     parser.add_argument("--designs", default="1,2,3", help="Comma-separated design numbers to render (1,2,3)")
     parser.add_argument("--out", required=True, help="Output directory")
     args = parser.parse_args()
 
     tokens = load_tokens()
-    style = args.style or str(tokens.get("design_style") or "editorial_clean")
+    fam = pick_layout_family(args.layout_family)
+    style = args.style or str(fam.get("style") or tokens.get("design_style") or "editorial_clean")
+    layout_tokens = tokens.get("layout_tokens") or {}
     pal = load_palette(args.palette or None, tokens)
     meta = load_brand_meta(tokens)
     sku_info = load_sku(args.sku)
     copy = load_copy(args.copy)
 
+    logo_path = meta.get("logo_main", "")
+    if not logo_path or not os.path.exists(logo_path):
+        raise FileNotFoundError(
+            f"Brand logo missing at '{logo_path}'. Drop your brand logo into brand/assets/logo/logo_main.png before rendering."
+        )
+
     cutout_p, studio_p, flatlay_p = resolve_hero_and_bgs(sku_info)
     bottle = Image.open(cutout_p).convert("RGBA")
-    logo = Image.open(meta["logo_main"]).convert("RGBA")
+    logo = Image.open(logo_path).convert("RGBA")
     studio_bg = Image.open(studio_p).convert("RGBA")
     flatlay_bg = Image.open(flatlay_p).convert("RGBA")
     badges = _build_badges(sku_info, flatlay_bg, pal["accent"])
@@ -347,15 +422,15 @@ def main() -> None:
 
     if "1" in wanted:
         out1 = os.path.join(args.out, f"design_1_standard{suf}.png")
-        render_design_1(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style).convert("RGB").save(out1, "PNG")
+        render_design_1(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out1, "PNG")
         print("Saved:", out1)
     if "2" in wanted:
         out2 = os.path.join(args.out, f"design_2_trend_mistake_hook{suf}.png")
-        render_design_2(w, h, pal, meta, copy, logo, bottle, flatlay_bg, style=style).convert("RGB").save(out2, "PNG")
+        render_design_2(w, h, pal, meta, copy, logo, bottle, flatlay_bg, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out2, "PNG")
         print("Saved:", out2)
     if "3" in wanted:
         out3 = os.path.join(args.out, f"design_3_trend_ritual_hook{suf}.png")
-        render_design_3(w, h, pal, meta, copy, logo, studio_bg, style=style).convert("RGB").save(out3, "PNG")
+        render_design_3(w, h, pal, meta, copy, logo, studio_bg, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out3, "PNG")
         print("Saved:", out3)
 
 

@@ -12,11 +12,84 @@ import argparse
 import csv
 import json
 import os
+import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+
+def extract_accent_from_logo(logo_path: Path) -> Optional[str]:
+    """Sample dominant non-neutral accent color from brand logo PNG if present (#16)."""
+    if not logo_path.exists():
+        return None
+    try:
+        from PIL import Image
+        im = Image.open(logo_path).convert("RGBA").resize((64, 64))
+        buckets: Dict[Tuple[int, int, int], int] = {}
+        for r, g, b, a in im.getdata():
+            if a < 128:
+                continue
+            # Skip near-black, near-white, and flat grey pixels
+            mx, mn = max(r, g, b), min(r, g, b)
+            if mx < 35 or mn > 225 or (mx - mn) < 28:
+                continue
+            key = (r // 16 * 16, g // 16 * 16, b // 16 * 16)
+            buckets[key] = buckets.get(key, 0) + 1
+        if not buckets:
+            return None
+        best = max(buckets.items(), key=lambda kv: kv[1])[0]
+        return f"#{best[0]:02X}{best[1]:02X}{best[2]:02X}"
+    except Exception:
+        return None
+
+
+def detect_and_download_google_fonts(website_url: str, fonts_dir: Path) -> Dict[str, Any]:
+    """Inspect website HTML for Google Fonts links, download .ttf files, and flag non-Google/paid families (#15)."""
+    result: Dict[str, Any] = {"detected_google_families": [], "downloaded_files": [], "paid_or_custom_fonts_notice": []}
+    if not website_url or "example-brand.com" in website_url:
+        return result
+    try:
+        from http_client import request_with_retry
+        resp = request_with_retry("GET", website_url, timeout=15)
+        html_txt = resp.text or ""
+        gf_links = re.findall(r'https://fonts\.googleapis\.com/css2?\?[^"\'\s>]+', html_txt)
+        families: List[str] = []
+        for link in gf_links:
+            for fam in re.findall(r"family=([^&:\"]+)", link):
+                clean = fam.replace("+", " ").split(":")[0].strip()
+                if clean and clean not in families:
+                    families.append(clean)
+        result["detected_google_families"] = families
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        for link in gf_links[:3]:
+            css_resp = request_with_retry(
+                "GET",
+                link.replace("&amp;", "&"),
+                headers={"User-Agent": "Mozilla/5.0 (compatible; BrandStudioFontBot/1.0)"},
+                timeout=15,
+            )
+            ttf_urls = re.findall(r"url\((https://fonts\.gstatic\.com/[^)]+\.ttf)\)", css_resp.text or "")
+            for idx, u in enumerate(ttf_urls[:4]):
+                fname = f"google_font_{idx + 1}_{os.path.basename(u.split('?')[0])}"
+                out_f = fonts_dir / fname
+                f_resp = request_with_retry("GET", u, timeout=15)
+                if f_resp.ok and len(f_resp.content) > 1000:
+                    out_f.write_bytes(f_resp.content)
+                    result["downloaded_files"].append(fname)
+        # Flag @font-face custom/paid fonts hosted outside Google Fonts
+        custom_faces = re.findall(r"font-family:\s*['\"]?([A-Za-z0-9\s\-]+)['\"]?", html_txt)
+        for cf in dict.fromkeys(c.strip() for c in custom_faces):
+            if cf and cf.lower() not in {"sans-serif", "serif", "monospace", "inherit", "system-ui"} and cf not in families:
+                result["paid_or_custom_fonts_notice"].append(cf)
+    except Exception:
+        pass
+    return result
 
 
 def _check_env_booleans() -> Dict[str, bool]:
@@ -121,11 +194,21 @@ def main() -> int:
     parser.add_argument("--accent-color", default="#D9A441", help="Accent/border hex")
     parser.add_argument("--secondary-color", "--kraft-color", dest="secondary_color", default="#E8DFD1", help="Packaging/secondary warm hex")
     parser.add_argument("--seal-black", default="#14171A", help="Dark badge/footer hex")
-    parser.add_argument("--default-country", default="", help="ISO-2 target market country code (e.g. IN or US)")
+    parser.add_argument("--currency-symbol", default="", help="Currency symbol (e.g. $, ₹, £ — asked at onboarding, no silent default)")
+    parser.add_argument("--currency-code", default="", help="ISO 4217 currency code (e.g. INR, USD, GBP)")
+    parser.add_argument("--country-iso2", "--default-country", dest="country_iso2", default="", help="ISO-2 target market country code (e.g. IN, US, GB — required)")
+    parser.add_argument("--calling-code", default="", help="Country calling code digits without '+' (e.g. 91, 1, 44 — required for local WhatsApp numbers)")
+    parser.add_argument("--timezone", default="", help="Valid IANA timezone (e.g. Asia/Kolkata, America/New_York — required)")
+    parser.add_argument("--daily-budget-cap", type=float, default=0.0, help="Max daily paid media budget cap in brand currency")
+    parser.add_argument("--compliance-category", default="skincare_haircare", choices=["skincare_haircare", "supplements_wellness", "apparel_general", "saas_digital"])
+    parser.add_argument("--avg-price", type=float, default=0.0, help="Average selling price per order/SKU (for unit economics)")
+    parser.add_argument("--avg-cogs", type=float, default=0.0, help="Average product cost / COGS per order")
+    parser.add_argument("--avg-shipping", type=float, default=0.0, help="Average shipping/fulfillment cost per order")
+    parser.add_argument("--rto-pct", type=float, default=-1.0, help="Expected COD/RTO/return rate % (0-80)")
+    parser.add_argument("--repeat-rate-pct", type=float, default=-1.0, help="Expected customer repeat purchase rate %")
+    parser.add_argument("--free-shipping-threshold", type=float, default=0.0, help="Free-shipping threshold")
     parser.add_argument("--design-style", default="editorial_clean", choices=["editorial_clean", "dark_glow"], help="Default social card visual style")
-    parser.add_argument("--currency-symbol", default="$", help="Currency symbol (default: $)")
-    parser.add_argument("--currency-code", default="USD", help="ISO 4217 currency code (default: USD)")
-    parser.add_argument("--free-shipping-threshold", type=float, default=50.0, help="Free-shipping threshold (default: 50)")
+    parser.add_argument("--fetch-web-fonts", action="store_true", help="Detect & download Google Fonts from --website into brand/assets/fonts/")
     parser.add_argument("--reset-brand", action="store_true", help="Overwrite brand_tokens.json with new brand settings")
     args = parser.parse_args()
 
@@ -140,18 +223,36 @@ def main() -> int:
         args.tagline = input(f"Tagline [{args.tagline}]: ").strip() or args.tagline
         args.website = input(f"Website URL [{args.website}]: ").strip() or args.website
         args.instagram = input(f"Instagram Handle [{args.instagram}]: ").strip() or args.instagram
-        args.facebook = input("Facebook Page URL (optional): ").strip() or args.facebook
-        args.youtube = input("YouTube Channel URL (optional): ").strip() or args.youtube
-        args.pinterest = input("Pinterest Profile URL (optional): ").strip() or args.pinterest
-        args.linkedin = input("LinkedIn Page URL (optional): ").strip() or args.linkedin
-        args.tiktok = input("TikTok Profile URL (optional): ").strip() or args.tiktok
-        args.language = input(f"Primary Language / Dialect [{args.language}]: ").strip() or args.language
-        args.signature_symbol = input("Signature Brand Symbol / Seal / Motif (optional): ").strip() or args.signature_symbol
-        args.primary_bg = input(f"Primary Dark Color Hex [{args.primary_bg}]: ").strip() or args.primary_bg
-        args.accent_color = input(f"Accent Color Hex [{args.accent_color}]: ").strip() or args.accent_color
-        args.currency_symbol = input(f"Currency Symbol [{args.currency_symbol}]: ").strip() or args.currency_symbol
-        args.currency_code = input(f"Currency Code [{args.currency_code}]: ").strip() or args.currency_code
+        args.country_iso2 = input("Target Country ISO-2 (e.g. IN, US, GB — REQUIRED): ").strip().upper() or args.country_iso2
+        args.calling_code = re.sub(r"\D", "", input("Phone Calling Code digits (e.g. 91, 1, 44 — REQUIRED): ").strip() or args.calling_code)
+        args.timezone = input("IANA Timezone (e.g. Asia/Kolkata, America/New_York — REQUIRED): ").strip() or args.timezone
+        args.currency_code = input("Currency Code (e.g. INR, USD, GBP — REQUIRED): ").strip().upper() or args.currency_code
+        args.currency_symbol = input("Currency Symbol (e.g. ₹, $, £ — REQUIRED): ").strip() or args.currency_symbol
+        raw_cap = input("Daily Paid Ad Budget Cap (numeric, optional): ").strip()
+        if raw_cap:
+            args.daily_budget_cap = float(raw_cap)
+        raw_price = input("Average Product/Order Price (for unit economics, optional): ").strip()
+        if raw_price:
+            args.avg_price = float(raw_price)
+        raw_cogs = input("Average Product COGS (optional): ").strip()
+        if raw_cogs:
+            args.avg_cogs = float(raw_cogs)
+        raw_ship = input("Average Shipping Cost (optional): ").strip()
+        if raw_ship:
+            args.avg_shipping = float(raw_ship)
+        raw_rto = input("Expected COD/RTO/Return % (optional): ").strip()
+        if raw_rto:
+            args.rto_pct = float(raw_rto)
+        raw_rep = input("Expected Repeat Purchase Rate % (optional): ").strip()
+        if raw_rep:
+            args.repeat_rate_pct = float(raw_rep)
         args.reset_brand = True
+
+    if args.timezone:
+        try:
+            ZoneInfo(args.timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Invalid IANA timezone '{args.timezone}'. Example: 'Asia/Kolkata' or 'America/New_York'.") from exc
 
     dirs = [
         "brand/assets/logo",
@@ -190,6 +291,9 @@ def main() -> int:
             "@" + args.instagram.rstrip("/").split("/")[-1] if "instagram.com/" in args.instagram else f"@{args.instagram.lstrip('@')}"
         )
         ig_url = args.instagram if args.instagram.startswith("http") else f"https://www.instagram.com/{ig_handle.lstrip('@')}"
+        logo_accent = extract_accent_from_logo(ROOT / "brand" / "assets" / "logo" / "logo_main.png")
+        resolved_accent = logo_accent if (logo_accent and args.accent_color == "#D9A441") else args.accent_color
+        web_fonts = detect_and_download_google_fonts(args.website, ROOT / "brand" / "assets" / "fonts") if args.fetch_web_fonts else {}
         tokens = {
             "brand_name": args.brand_name,
             "brand_logotype": args.brand_name,
@@ -207,20 +311,30 @@ def main() -> int:
                 "linkedin": args.linkedin,
                 "tiktok": args.tiktok,
             },
+            "market": {
+                "country_iso2": args.country_iso2.strip().upper(),
+                "calling_code": re.sub(r"\D", "", args.calling_code or ""),
+                "timezone": args.timezone.strip(),
+                "currency_code": args.currency_code.strip().upper(),
+                "currency_symbol": args.currency_symbol.strip(),
+                "daily_budget_cap": args.daily_budget_cap if args.daily_budget_cap > 0 else None,
+            },
+            "compliance_category": args.compliance_category,
             "language": args.language,
-            "default_country": args.default_country.strip().upper(),
+            "default_country": args.country_iso2.strip().upper(),
+            "default_country_code": re.sub(r"\D", "", args.calling_code or ""),
             "design_style": args.design_style,
             "signature_symbol": args.signature_symbol,
             "email": f"hello@{args.website.replace('https://', '').replace('http://', '').strip('/').split('/')[0]}",
             "whatsapp_phone": args.phone,
             "phone_whatsapp": args.phone,
-            "currency_symbol": args.currency_symbol,
-            "currency_code": args.currency_code,
+            "currency_symbol": args.currency_symbol.strip(),
+            "currency_code": args.currency_code.strip().upper(),
             "free_shipping_threshold": args.free_shipping_threshold,
             "welcome_coupon": "WELCOME10",
             "colors": {
                 "logo_seal_dark": args.seal_black,
-                "brand_accent_gold": args.accent_color,
+                "brand_accent_gold": resolved_accent,
                 "secondary_packaging_warm": args.secondary_color,
                 "primary_dark": args.primary_bg,
                 "card_surface": args.card_bg,
@@ -228,6 +342,11 @@ def main() -> int:
                 "seal_black": args.seal_black,
                 "white": "#FFFFFF",
                 "crisp_white": "#FFFFFF",
+            },
+            "layout_tokens": {
+                "corner_radius": 20,
+                "border_width": 2,
+                "type_scale": 1.0,
             },
             "palettes": {
                 "primary_dark": {

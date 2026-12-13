@@ -8,9 +8,9 @@ This guide shows you **where to get your free Official Meta API keys in 5 minute
 
 | Content Type | Can You Review on Meta Before It Goes Live? | Where & How You Review It |
 |---|---|---|
-| **1. Paid Meta Campaigns (`RC / VC / LC / PC` + Catalog/DPA on IG & FB)**<br>*(RC = Reach, VC = Views, LC = Link Clicks, PC = Purchase Conversions, including Advantage+ Catalog Prospecting & Dynamic Retargeting via Product Sets)* | **YES — 100% Native inside Meta Ads Manager** | Our script creates every Campaign, Ad Set, Product Set reference, and Ad in **`PAUSED` status**. You open [Meta Ads Manager](https://adsmanager.facebook.com), click **Preview** (or open the mobile preview link our script gives you) to see how the ad looks in Instagram Feed, Stories, and Reels. **\$0 is spent** until you toggle it to **Active**. |
+| **1. Paid Meta Campaigns (`RC / VC / LC / PC` + Catalog/DPA on IG & FB)**<br>*(RC = Reach, VC = Views, LC = Link Clicks, PC = Purchase Conversions, including Advantage+ Catalog Prospecting & Dynamic Retargeting via Product Sets)* | **YES — 100% Native inside Meta Ads Manager** | Our script creates every Campaign, Ad Set, Creative, and Ad in **`PAUSED` status** (capped by `ops/red_flag_rules.json`). Open [Meta Ads Manager](https://adsmanager.facebook.com) to preview how the ad renders in Instagram Feed, Stories, and Reels. **$0 is spent** until you toggle it to **Active**. |
 | **2. Facebook Page Organic Posts & Reels** | **YES — 100% Native inside Meta Business Suite** | The Facebook Page API natively supports `published=false` (`DRAFT` or `SCHEDULED`). When our script pushes a Facebook post in Draft/Scheduled mode, it appears directly inside **[Meta Business Suite → Content → Drafts / Planner](https://business.facebook.com/latest/content_calendar)** where you can inspect, edit, or approve it before it goes public. |
-| **3. Instagram Organic Posts, Carousels & Reels** | **YES — Via 2 Review Methods** *(Note: Meta's Instagram API does not have a native "Drafts" tab inside the IG app)* | **Method A (Local Visual Approval Queue)**: Posts are staged in `outputs/social_schedule_queue.csv` with `status = PENDING_APPROVAL` and rendered in an interactive Instagram mockup page (`outputs/social_queue_preview.html`). Nothing posts to Instagram until changed to `APPROVED`.<br>**Method B (Unpublished IG Preview in Meta Ads Manager)**: We push the Instagram post as an unpublished dark-post preview (`is_published=false`), giving you an official Meta preview link (`fb.me/...`) to view the post directly inside your Instagram mobile app before publishing! |
+| **3. Instagram Organic Posts, Carousels & Reels** | **YES — Local Visual Review Queue** *(Note: Meta's Instagram Graph API does not offer a native IG App "Drafts" tab or future scheduling)* | Posts are staged in `outputs/social_schedule_queue.csv` with `status = PENDING_APPROVAL` and rendered in `outputs/social_queue_preview.html` with a per-item `content_hash`. Nothing publishes to Instagram until you approve that exact item & hash in chat or Local HQ. For mixed `IG+FB` future schedules, Facebook is scheduled natively while Instagram is queued (`IG_QUEUED_FOR_SCHEDULED_TIME`). |
 
 ---
 
@@ -37,7 +37,8 @@ You have two ways to generate your token:
    - `business_management`
 4. Click **Generate Access Token**, select your **Brand Facebook Page** and **Instagram Account** (`@your_brand`), and paste the token into `.env` as `META_ACCESS_TOKEN=...`.
 
-#### Option B: Permanent Never-Expiring Token via Business Settings (Best for Long-Term Automation)
+#### Option B: Long-Lived System User Token via Business Settings (Recommended for Production)
+*(Note: System User tokens can be configured for 60-day expiry or long-lived rotation in Business Settings; review permissions and rotate periodically.)*
 1. Go to **[https://business.facebook.com/settings/system-users](https://business.facebook.com/settings/system-users)**.
 2. Click **Add** to create a System User (Role: `Admin`), click **Assign Assets** (assign your Brand Page, Ad Account, and Instagram Account), and click **Generate New Token** with the same permissions above. This token **never expires**.
 
@@ -61,7 +62,7 @@ Before pushing any campaign to Meta Ads Manager, `scripts/meta_ads_campaign_buil
 | Decision | Standard Options | When to Use Each |
 | :--- | :--- | :--- |
 | **1. Portfolio / SKU (`Q-SKU`)** | • **Core Multi-Product Routine Pack** (`Hero Product A + Daily Essential B + Add-Ons`)<br>• **New SKU Discovery Pack**<br>• **Single Flagship SKU** | Use the **Multi-Product Routine Pack** for scaled acquisition (`\$30–\$50/day`); use a **Discovery Pack** for `\$20/day` product testing. |
-| **2. Objective (`ADS-TYPE`)** | • **`CTWA` (WhatsApp Conversations):** `OUTCOME_ENGAGEMENT` → `WHATSAPP` → `CONVERSATIONS`<br>• **`LC` (Website Traffic):** `OUTCOME_TRAFFIC` → `WEBSITE` → `LANDING_PAGE_VIEWS`<br>• **`PC` (Website Conversions):** `OUTCOME_SALES` → `PURCHASE` or `VIEW_CONTENT` | Use **`CTWA`** when you want Meta to optimize for actual **WhatsApp Chats Started**, **`LC`** for qualified Website Landing Page Views, and **`PC`** once CAPI / pixel event volume is established. |
+| **2. Objective (`ADS-TYPE`)** | • **`CTWA` (WhatsApp Conversations):** `OUTCOME_ENGAGEMENT` → `WHATSAPP` → `CONVERSATIONS`<br>• **`LC` (Website Traffic):** `OUTCOME_TRAFFIC` → `WEBSITE` → `LANDING_PAGE_VIEWS`<br>• **`PC` (Website Conversions):** `OUTCOME_SALES` → `PURCHASE` or `VIEW_CONTENT` | Use **`CTWA`** when you want Meta to optimize for actual **WhatsApp Chats Started**, **`LC`** for qualified Website Landing Page Views, and **`PC`** once your Meta Pixel has sufficient Purchase / ViewContent event volume (note: server-side CAPI is configured separately in Shopify/Meta Events Manager). |
 | **3. Creative Pack (`ADS-PACK`)** | • **Unified 3-Ad Pack in 1 Focused Ad Set:** `1 Multi-Product Carousel + 1 Video Reel + 1 Hero Static (4:5)` with optional **Zero Price Mention (`--no-price-mention`)** | Keeps daily budgets consolidated inside **1 Ad Set** while letting Meta's auction test Carousel vs. Video vs. Static automatically. |
 | **4. Daily Budget (`ADS-BUDGET`)** | • Configure per your currency (`BRAND_CURRENCY_SYMBOL` in `.env`, e.g., `\$50/day` WhatsApp `CTWA`, `\$30/day` Website `LC`, `\$20/day` Discovery Test) | Matches your configured currency minor-unit conversion (`daily_budget * 100`). |
 
@@ -79,14 +80,14 @@ Before pushing any campaign to Meta Ads Manager, `scripts/meta_ads_campaign_buil
 docker run --rm -v "${PWD}:/workspace" -w /workspace brand-studio-devcontainer:latest `
   python scripts/meta_ads_campaign_builder.py --type CTWA --ad-pack unified_3ad --sku-id core-routine-wa `
   --product-name "Core Routine Pack" --daily-budget 50 --gender all --age-min 25 --age-max 55 `
-  --countries US --regions "California,New York,Texas" --placements open_all_with_stories `
+  --countries <YOUR_ISO2_COUNTRY> --regions "<STATE_1>,<STATE_2>" --daily-budget <YOUR_DAILY_BUDGET> --placements open_all_with_stories `
   --exclude-purchasers-180d --no-price-mention --wa-ref-code WA --stage-only
 
 # 2. Stage Campaign 2: Core Routine Website LC ($30/day)
 docker run --rm -v "${PWD}:/workspace" -w /workspace brand-studio-devcontainer:latest `
   python scripts/meta_ads_campaign_builder.py --type LC --ad-pack unified_3ad --sku-id core-routine-web `
   --product-name "Core Routine Pack" --daily-budget 30 --gender all --age-min 25 --age-max 55 `
-  --countries US --placements open_all_with_stories `
+  --countries <YOUR_ISO2_COUNTRY> --daily-budget <YOUR_DAILY_BUDGET> --placements open_all_with_stories `
   --exclude-purchasers-180d --no-price-mention --stage-only
 ```
 

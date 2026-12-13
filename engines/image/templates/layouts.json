@@ -1,0 +1,55 @@
+{
+  "version": "1.0",
+  "cooldown_days": 30,
+  "min_font_px": 21,
+  "families": [
+    {
+      "id": "hero_editorial",
+      "label": "Hero Editorial Product + Callouts",
+      "hallmark_seed": "08-photographic",
+      "renderer": "design_1",
+      "style": "editorial_clean",
+      "best_for": ["product_launch", "ingredient_spotlight"]
+    },
+    {
+      "id": "split_comparison",
+      "label": "Split Us-vs-Regular Comparison",
+      "hallmark_seed": "15-split-studio",
+      "renderer": "design_2",
+      "style": "editorial_clean",
+      "best_for": ["mistake_hook", "objection_buster"]
+    },
+    {
+      "id": "ritual_steps",
+      "label": "3-Step Routine Split Panel",
+      "hallmark_seed": "14-narrative-workflow",
+      "renderer": "design_3",
+      "style": "editorial_clean",
+      "best_for": ["how_to", "daily_ritual"]
+    },
+    {
+      "id": "dark_spotlight",
+      "label": "Dark Studio Spotlight Hero",
+      "hallmark_seed": "03-marquee-hero",
+      "renderer": "design_1",
+      "style": "dark_glow",
+      "best_for": ["premium_hero", "retargeting"]
+    },
+    {
+      "id": "stat_callout",
+      "label": "Stat-Led Clean Proof Card",
+      "hallmark_seed": "04-stat-led",
+      "renderer": "design_1",
+      "style": "editorial_clean",
+      "best_for": ["social_proof", "offer_highlight"]
+    },
+    {
+      "id": "minimal_product_poster",
+      "label": "Minimal Type Specimen + Product",
+      "hallmark_seed": "17-type-specimen",
+      "renderer": "design_3",
+      "style": "editorial_clean",
+      "best_for": ["brand_awareness", "carousel_cover"]
+    }
+  ]
+}

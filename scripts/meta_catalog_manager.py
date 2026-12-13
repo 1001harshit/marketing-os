@@ -1,12 +1,16 @@
-"""Manage Meta Shopify-synced Product Catalogs & Product Sets safely via Graph API v21.0."""
+"""Manage Meta Shopify-synced Product Catalogs & Product Sets safely via configurable Graph API."""
 
 import argparse
 import json
 import os
+import sys
 from typing import Any, Dict, List, Optional, Tuple
-import requests
 
-GRAPH_URL = "https://graph.facebook.com/v21.0"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from http_client import meta_graph_url, meta_paginate, request_with_retry  # noqa: E402
+
 PRODUCTS_JSON = "brand/products.json"
 
 
@@ -28,16 +32,19 @@ def discover_catalog_id(token: str, env: Dict[str, str], explicit_id: str = "") 
     if env.get("META_CATALOG_ID"):
         return env["META_CATALOG_ID"]
     ad_account = env.get("META_AD_ACCOUNT_ID", "act_XXXXXXXXXXXX")
-    acc = requests.get(
-        f"{GRAPH_URL}/{ad_account}",
+    graph_base = meta_graph_url(env)
+    acc = request_with_retry(
+        "GET",
+        f"{graph_base}/{ad_account}",
         params={"fields": "id,business{id,name}", "access_token": token},
         timeout=20,
     ).json()
     bid = (acc.get("business") or {}).get("id")
     if not bid:
         raise RuntimeError("Could not resolve Business Portfolio ID; pass --catalog-id or set META_CATALOG_ID in .env.")
-    cats = requests.get(
-        f"{GRAPH_URL}/{bid}/owned_product_catalogs",
+    cats = request_with_retry(
+        "GET",
+        f"{graph_base}/{bid}/owned_product_catalogs",
         params={"fields": "id,name,product_count", "access_token": token},
         timeout=20,
     ).json().get("data", [])
@@ -94,10 +101,12 @@ def build_product_set_filter(group_ids: List[str]) -> Dict[str, Any]:
 
 def list_catalogs(token: str, env: Dict[str, str]) -> None:
     ad_account = env.get("META_AD_ACCOUNT_ID", "act_XXXXXXXXXXXX")
-    acc = requests.get(f"{GRAPH_URL}/{ad_account}", params={"fields": "business{id,name}", "access_token": token}, timeout=20).json()
+    graph_base = meta_graph_url(env)
+    acc = request_with_retry("GET", f"{graph_base}/{ad_account}", params={"fields": "business{id,name}", "access_token": token}, timeout=20).json()
     bid = (acc.get("business") or {}).get("id")
-    cats = requests.get(
-        f"{GRAPH_URL}/{bid}/owned_product_catalogs",
+    cats = request_with_retry(
+        "GET",
+        f"{graph_base}/{bid}/owned_product_catalogs",
         params={"fields": "id,name,product_count,vertical", "access_token": token},
         timeout=20,
     ).json()
@@ -106,32 +115,28 @@ def list_catalogs(token: str, env: Dict[str, str]) -> None:
 
 
 def list_sets(token: str, catalog_id: str) -> List[Dict[str, Any]]:
-    res = requests.get(
-        f"{GRAPH_URL}/{catalog_id}/product_sets",
+    sets = meta_paginate(
+        f"{meta_graph_url()}/{catalog_id}/product_sets",
         params={"fields": "id,name,product_count,filter", "limit": 50, "access_token": token},
         timeout=20,
-    ).json()
-    if "error" in res:
-        raise RuntimeError(f"Meta Catalog API error: {res['error'].get('message')}")
-    sets = res.get("data", [])
+    )
     for s in sets:
         print(f"Set: {s['id']} | {s['name']} | Products: {s.get('product_count')}")
     return sets
 
 
 def list_products(token: str, catalog_id: str, limit: int = 60) -> None:
-    res = requests.get(
-        f"{GRAPH_URL}/{catalog_id}/products",
+    prods = meta_paginate(
+        f"{meta_graph_url()}/{catalog_id}/products",
         params={
             "fields": "id,retailer_id,name,price,sale_price,availability,visibility,product_group{retailer_id}",
             "limit": limit,
             "access_token": token,
         },
+        max_items=limit,
         timeout=20,
-    ).json()
-    if "error" in res:
-        raise RuntimeError(f"Meta Catalog API error: {res['error'].get('message')}")
-    for p in res.get("data", []):
+    )
+    for p in prods:
         gid = (p.get("product_group") or {}).get("retailer_id", "")
         print(
             f"{p.get('retailer_id',''):16s} | grp:{gid:14s} | {p.get('name',''):34s} | "
@@ -150,8 +155,9 @@ def create_set(token: str, catalog_id: str, name: str, skus: str, dry_run: bool 
         out = {"dry_run": True, "catalog_id": catalog_id, "name": name, "matched": matched, "filter": flt}
         print(json.dumps(out, indent=2))
         return out
-    res = requests.post(
-        f"{GRAPH_URL}/{catalog_id}/product_sets",
+    res = request_with_retry(
+        "POST",
+        f"{meta_graph_url()}/{catalog_id}/product_sets",
         data={"name": name, "filter": json.dumps(flt), "access_token": token},
         timeout=20,
     ).json()
@@ -172,8 +178,9 @@ def update_set(
 ) -> Dict[str, Any]:
     if not product_set_id:
         raise ValueError("--product-set-id is required for --action update-set.")
-    cur = requests.get(
-        f"{GRAPH_URL}/{product_set_id}",
+    cur = request_with_retry(
+        "GET",
+        f"{meta_graph_url()}/{product_set_id}",
         params={"fields": "id,name,filter", "access_token": token},
         timeout=20,
     ).json()
@@ -214,7 +221,7 @@ def update_set(
         print(json.dumps(out, indent=2))
         return out
 
-    res = requests.post(f"{GRAPH_URL}/{product_set_id}", data=payload, timeout=20).json()
+    res = request_with_retry("POST", f"{meta_graph_url()}/{product_set_id}", data=payload, timeout=20).json()
     if "error" in res:
         raise RuntimeError(f"Update Product Set failed: {res['error'].get('message')}")
     print(f"[OK] Updated Product Set {product_set_id} ({len(new_groups)} SKU groups) -> {res}")

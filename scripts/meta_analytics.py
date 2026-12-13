@@ -72,6 +72,21 @@ def load_json_if_exists(path: str) -> Dict[str, Any]:
         return {}
 
 
+def estimate_test_budget(target_cpa: Optional[float], target_conversions: int = 15, days: int = 7) -> Dict[str, Any]:
+    """Size a statistically meaningful test budget from unit-economics Target CPA (#9)."""
+    if not target_cpa or target_cpa <= 0:
+        return {"configured": False, "note": "Cannot size test budget — configure COGS / Target CPA in brand/products.json first."}
+    total = round(target_cpa * target_conversions, 2)
+    return {
+        "configured": True,
+        "target_cpa": round(target_cpa, 2),
+        "target_conversions": target_conversions,
+        "recommended_test_budget_total": total,
+        "recommended_daily_budget": round(total / max(1, days), 2),
+        "days": days,
+    }
+
+
 def compute_unit_economics_thresholds(
     products_data: Optional[Dict[str, Any]] = None,
     brand_tokens: Optional[Dict[str, Any]] = None,
@@ -80,20 +95,21 @@ def compute_unit_economics_thresholds(
     target_cpa_override: Optional[float] = None,
     target_cost_per_chat_override: Optional[float] = None,
     leak_spend_override: Optional[float] = None,
-) -> Dict[str, float]:
+    fatigue_threshold_override: Optional[float] = None,
+    min_win_purchases_override: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     Derive Break-Even ROAS, RTO-Adjusted Break-Even ROAS, Win ROAS, and Leak Spend thresholds
-    from actual catalog COGS/shipping/margin rather than arbitrary hardcoded numbers.
+    STRICTLY from configured catalog COGS/shipping/margin (never fabricates fake 35 / 60% / 10% fallbacks).
     """
     pdata = products_data if products_data is not None else load_json_if_exists("brand/products.json")
     btok = brand_tokens if brand_tokens is not None else load_json_if_exists("brand/brand_tokens.json")
     store_ue = pdata.get("store_unit_economics") or btok.get("unit_economics") or {}
 
-    # Compute catalog-derived margin & AOV if product prices + COGS are populated
     margin_samples: List[float] = []
     price_samples: List[float] = []
     rto_samples: List[float] = []
-    default_ship = float(store_ue.get("default_shipping_cost", 0.0) or 0.0)
+    default_ship = float(store_ue.get("default_shipping_cost") or 0.0)
 
     for p in pdata.get("products", []):
         if p.get("is_duplicate_listing"):
@@ -112,13 +128,47 @@ def compute_unit_economics_thresholds(
                 net_contrib = max(0.0, price - float(cogs) - ship)
                 margin_samples.append((net_contrib / price) * 100.0)
 
-    avg_price = (sum(price_samples) / len(price_samples)) if price_samples else 35.0
-    derived_margin_pct = (sum(margin_samples) / len(margin_samples)) if margin_samples else float(store_ue.get("gross_margin_pct", 60.0) or 60.0)
+    explicit_margin = store_ue.get("gross_margin_pct")
+    fatigue_thresh = float(
+        fatigue_threshold_override
+        if fatigue_threshold_override is not None
+        else (store_ue.get("fatigue_frequency_threshold") or 2.4)
+    )
+    min_purch = int(
+        min_win_purchases_override
+        if min_win_purchases_override is not None
+        else (store_ue.get("min_purchases_for_win") or 3)
+    )
+    min_chats = int(store_ue.get("min_chats_for_win") or 10)
+    min_clicks = int(store_ue.get("min_clicks_for_leak") or 30)
+
+    # Zero made-up profitability fallbacks (#9): if neither COGS nor gross_margin_pct is provided, report unconfigured!
+    if gross_margin_pct_override is None and not margin_samples and explicit_margin is None:
+        return {
+            "configured": False,
+            "note": "Cannot judge profitability — unit economics (COGS / gross_margin_pct) are not configured in brand/products.json.",
+            "avg_catalog_price": round(sum(price_samples) / len(price_samples), 2) if price_samples else None,
+            "gross_margin_pct": None,
+            "rto_pct": float(rto_pct_override) if rto_pct_override is not None else (float(store_ue["target_rto_pct"]) if store_ue.get("target_rto_pct") is not None else 0.0),
+            "break_even_roas": None,
+            "rto_adjusted_break_even_roas": None,
+            "win_roas_threshold": None,
+            "target_cpa": float(target_cpa_override) if target_cpa_override is not None else (float(store_ue["target_cpa"]) if store_ue.get("target_cpa") is not None else None),
+            "target_cost_per_chat": float(target_cost_per_chat_override) if target_cost_per_chat_override is not None else (float(store_ue["target_cost_per_chat"]) if store_ue.get("target_cost_per_chat") is not None else None),
+            "leak_spend_threshold": float(leak_spend_override) if leak_spend_override is not None else (float(store_ue["leak_spend_threshold"]) if store_ue.get("leak_spend_threshold") is not None else None),
+            "fatigue_frequency_threshold": fatigue_thresh,
+            "min_purchases_for_win": min_purch,
+            "min_chats_for_win": min_chats,
+            "min_clicks_for_leak": min_clicks,
+        }
+
+    avg_price = (sum(price_samples) / len(price_samples)) if price_samples else None
+    derived_margin_pct = (sum(margin_samples) / len(margin_samples)) if margin_samples else float(explicit_margin)
     gross_margin_pct = float(gross_margin_pct_override) if gross_margin_pct_override is not None else derived_margin_pct
     gross_margin_pct = min(max(gross_margin_pct, 5.0), 99.0)
     margin_ratio = gross_margin_pct / 100.0
 
-    default_rto = (sum(rto_samples) / len(rto_samples)) if rto_samples else float(store_ue.get("target_rto_pct", 10.0) or 0.0)
+    default_rto = (sum(rto_samples) / len(rto_samples)) if rto_samples else float(store_ue.get("target_rto_pct") or 0.0)
     rto_pct = float(rto_pct_override) if rto_pct_override is not None else default_rto
     rto_pct = min(max(rto_pct, 0.0), 80.0)
     delivery_keep_ratio = max(0.10, 1.0 - (rto_pct / 100.0))
@@ -127,31 +177,42 @@ def compute_unit_economics_thresholds(
     rto_adjusted_break_even_roas = round(1.0 / (margin_ratio * delivery_keep_ratio), 2)
     win_roas_threshold = round(rto_adjusted_break_even_roas * 1.25, 2)
 
-    default_cpa = float(store_ue.get("target_cpa") or round(avg_price * margin_ratio * delivery_keep_ratio * 0.8, 2))
-    target_cpa = float(target_cpa_override) if target_cpa_override is not None else max(1.0, default_cpa)
+    default_cpa = float(store_ue["target_cpa"]) if store_ue.get("target_cpa") is not None else (
+        round(avg_price * margin_ratio * delivery_keep_ratio * 0.8, 2) if avg_price else None
+    )
+    target_cpa = float(target_cpa_override) if target_cpa_override is not None else default_cpa
 
-    default_chat_cost = float(store_ue.get("target_cost_per_chat") or round(target_cpa * 0.15, 2))
-    target_cost_per_chat = float(target_cost_per_chat_override) if target_cost_per_chat_override is not None else max(0.25, default_chat_cost)
+    default_chat_cost = float(store_ue["target_cost_per_chat"]) if store_ue.get("target_cost_per_chat") is not None else (
+        round(target_cpa * 0.15, 2) if target_cpa else None
+    )
+    target_cost_per_chat = float(target_cost_per_chat_override) if target_cost_per_chat_override is not None else default_chat_cost
 
     leak_spend_threshold = (
         float(leak_spend_override)
         if leak_spend_override is not None
-        else round(float(store_ue.get("leak_spend_threshold") or (target_cpa * 2.0)), 2)
+        else (
+            float(store_ue["leak_spend_threshold"])
+            if store_ue.get("leak_spend_threshold") is not None
+            else (round(target_cpa * 2.0, 2) if target_cpa else None)
+        )
     )
 
     return {
-        "avg_catalog_price": round(avg_price, 2),
+        "configured": True,
+        "avg_catalog_price": round(avg_price, 2) if avg_price else None,
         "gross_margin_pct": round(gross_margin_pct, 2),
         "rto_pct": round(rto_pct, 2),
         "break_even_roas": break_even_roas,
         "rto_adjusted_break_even_roas": rto_adjusted_break_even_roas,
         "win_roas_threshold": win_roas_threshold,
-        "target_cpa": round(target_cpa, 2),
-        "target_cost_per_chat": round(target_cost_per_chat, 2),
+        "target_cpa": round(target_cpa, 2) if target_cpa else None,
+        "target_cost_per_chat": round(target_cost_per_chat, 2) if target_cost_per_chat else None,
         "leak_spend_threshold": leak_spend_threshold,
-        "min_purchases_for_win": int(store_ue.get("min_purchases_for_win", 3) or 3),
-        "min_chats_for_win": int(store_ue.get("min_chats_for_win", 10) or 10),
-        "min_clicks_for_leak": int(store_ue.get("min_clicks_for_leak", 30) or 30),
+        "fatigue_frequency_threshold": fatigue_thresh,
+        "min_purchases_for_win": min_purch,
+        "min_chats_for_win": min_chats,
+        "min_clicks_for_leak": min_clicks,
+        "budget_sizing": estimate_test_budget(target_cpa),
     }
 
 
@@ -191,10 +252,10 @@ def fetch_campaign_metadata(token: str, ad_account: str, graph_base: str) -> Dic
 
 
 def fetch_adset_metadata(token: str, ad_account: str, graph_base: str) -> Dict[str, Dict[str, Any]]:
-    """Fetch adset destination_type and optimization_goal across all pages to separate Website vs WhatsApp adsets."""
+    """Fetch adset destination_type, optimization_goal, and effective_status (for learning-phase detection)."""
     rows = meta_paginate(
         f"{graph_base}/{ad_account}/adsets",
-        params={"fields": "id,name,campaign_id,destination_type,optimization_goal", "limit": 200, "access_token": token},
+        params={"fields": "id,name,campaign_id,destination_type,optimization_goal,effective_status,learning_stage_info", "limit": 200, "access_token": token},
     )
     return {a["id"]: a for a in rows if a.get("id")}
 
@@ -276,11 +337,12 @@ def is_whatsapp_adset(row: Dict[str, Any], adset_meta: Dict[str, Dict[str, Any]]
     return False
 
 
-def aggregate_campaign_summary(camps: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Synthesize an account-level summary dict from filtered campaign rows."""
+def aggregate_campaign_summary(camps: List[Dict[str, Any]], account_reach: Optional[float] = None) -> Dict[str, Any]:
+    """Synthesize summary dict from filtered campaign rows; uses deduplicated account-level reach when available (#10)."""
     spend = sum(_num(c, "spend") for c in camps)
     impr = sum(_num(c, "impressions") for c in camps)
-    reach = sum(_num(c, "reach") for c in camps)
+    # Never sum campaign reach when deduplicated account_reach is available (summing double-counts overlapping users!)
+    reach = account_reach if (account_reach is not None and account_reach > 0) else max((_num(c, "reach") for c in camps), default=0.0)
     clicks = sum(_num(c, "inline_link_clicks") or _num(c, "clicks") for c in camps)
     lpv = sum(extract_action(c.get("actions", []), ACTION_KEYS["lpv"]) for c in camps)
     atc = sum(extract_action(c.get("actions", []), ACTION_KEYS["atc"]) for c in camps)
@@ -366,19 +428,25 @@ def classify_ad_performance(
     revenue: float,
     wa_chats: float,
     frequency: float,
-    ue: Dict[str, float],
+    ue: Dict[str, Any],
 ) -> Tuple[str, Optional[str], Optional[str]]:
-    """
-    Classify an ad using unit-economics & statistical sample-size guards.
-    Returns (status_badge, win_bullet_or_none, leak_bullet_or_none).
-    """
+    """Classify an ad using editable unit-economics & sample-size guards (returns CANNOT JUDGE PROFIT if unconfigured)."""
     roas = (revenue / spend) if spend > 0 else 0.0
-    net_roas = roas * (1.0 - ue["rto_pct"] / 100.0)
-    win_roas = ue["win_roas_threshold"]
-    min_purch = int(ue["min_purchases_for_win"])
-    min_chats = int(ue["min_chats_for_win"])
-    min_clicks = int(ue["min_clicks_for_leak"])
-    leak_spend = ue["leak_spend_threshold"]
+    rto_pct = float(ue.get("rto_pct") or 0.0)
+    net_roas = roas * (1.0 - rto_pct / 100.0)
+    fatigue_thresh = float(ue.get("fatigue_frequency_threshold") or 2.4)
+    min_purch = int(ue.get("min_purchases_for_win") or 3)
+    min_chats = int(ue.get("min_chats_for_win") or 10)
+    min_clicks = int(ue.get("min_clicks_for_leak") or 30)
+
+    if not ue.get("configured", True):
+        if frequency > fatigue_thresh:
+            return f"FATIGUE (>{fatigue_thresh:.1f})", None, None
+        return "UNIT ECON UNCONFIGURED", None, None
+
+    win_roas = float(ue["win_roas_threshold"])
+    leak_spend = ue.get("leak_spend_threshold")
+    chat_target = ue.get("target_cost_per_chat")
 
     win_msg: Optional[str] = None
     leak_msg: Optional[str] = None
@@ -387,23 +455,23 @@ def classify_ad_performance(
         cpa = spend / purchases
         status = "SCALE WIN"
         win_msg = (
-            f"{int(purchases)} purchases, {roas:.2f}x Gross ROAS ({net_roas:.2f}x Net after {ue['rto_pct']:.0f}% RTO; "
+            f"{int(purchases)} purchases, {roas:.2f}x Gross ROAS ({net_roas:.2f}x Net after {rto_pct:.0f}% RTO; "
             f"CPA {CURRENCY}{cpa:,.2f}) on {CURRENCY}{spend:,.2f} spend"
         )
-    elif spend > 0 and wa_chats >= min_chats and (spend / wa_chats) <= ue["target_cost_per_chat"]:
+    elif spend > 0 and chat_target and wa_chats >= min_chats and (spend / wa_chats) <= chat_target:
         status = "CHAT WIN"
         win_msg = (
             f"{int(wa_chats)} messaging chats at {CURRENCY}{(spend / wa_chats):,.2f}/chat "
-            f"(target <= {CURRENCY}{ue['target_cost_per_chat']:,.2f}) on {CURRENCY}{spend:,.2f} spend"
+            f"(target <= {CURRENCY}{chat_target:,.2f}) on {CURRENCY}{spend:,.2f} spend"
         )
-    elif spend >= leak_spend and purchases == 0 and wa_chats == 0 and clicks >= min_clicks:
+    elif leak_spend and spend >= leak_spend and purchases == 0 and wa_chats == 0 and clicks >= min_clicks:
         status = "BUDGET LEAK"
         leak_msg = (
             f"{CURRENCY}{spend:,.2f} spend (>= {CURRENCY}{leak_spend:,.2f}) across {int(clicks)} link clicks "
             f"with 0 purchases & 0 messaging chats (Freq {frequency:.2f})"
         )
-    elif frequency > 2.4:
-        status = "FATIGUE (>2.4)"
+    elif frequency > fatigue_thresh:
+        status = f"FATIGUE (>{fatigue_thresh:.1f})"
     elif purchases > 0 and purchases < min_purch and roas >= win_roas:
         status = f"EARLY SIGNAL (<{min_purch} conv)"
     elif purchases > 0 or wa_chats > 0:
@@ -445,14 +513,15 @@ def build_ads_markdown(
     ads = [a for a in all_ads if _keep(a.get("campaign_id", ""), a.get("campaign_name", ""))]
     excluded_count = len(all_camps) - len(camps)
 
+    acct_reach = _num(acc_list[0], "reach") if acc_list else None
     if scope == "campaign" and campaign_id:
         camps = [c for c in camps if c.get("campaign_id") == campaign_id]
         ads = [a for a in ads if a.get("campaign_id") == campaign_id]
         summary = camps[0] if camps else {}
     elif cohort in ("current", "legacy"):
-        summary = aggregate_campaign_summary(camps) if camps else {}
+        summary = aggregate_campaign_summary(camps, account_reach=acct_reach if cohort == "all" else None) if camps else {}
     else:
-        summary = acc_list[0] if acc_list else (aggregate_campaign_summary(camps) if camps else {})
+        summary = acc_list[0] if acc_list else (aggregate_campaign_summary(camps, account_reach=acct_reach) if camps else {})
 
     spend = _num(summary, "spend")
     impr = _num(summary, "impressions")
@@ -491,34 +560,60 @@ def build_ads_markdown(
         )
         lines.append("")
 
+    ue_ok = bool(ue_cfg.get("configured", True))
+    fatigue_thresh = float(ue_cfg.get("fatigue_frequency_threshold") or 2.4)
+    learning_adsets = [
+        a.get("name") or aid
+        for aid, a in adset_meta.items()
+        if "LEARNING" in str(a.get("effective_status") or "").upper()
+        or str((a.get("learning_stage_info") or {}).get("status") or "").upper() in {"LEARNING", "FAIL"}
+    ]
+    active_campaign_ids = [
+        cid for cid, cm in camp_meta.items() if str(cm.get("effective_status") or "").upper() == "ACTIVE"
+    ]
+
+    ue_banner = (
+        f"> [!IMPORTANT] **Active Unit-Economics Thresholds (`brand/products.json`):** Gross Margin `{ue_cfg['gross_margin_pct']:.1f}%` · "
+        f"Expected RTO/Return `{ue_cfg['rto_pct']:.1f}%` · **Break-Even ROAS `{ue_cfg['break_even_roas']:.2f}x`** "
+        f"(**RTO-Adjusted Break-Even `{ue_cfg['rto_adjusted_break_even_roas']:.2f}x`**) · "
+        f"Scale Win `>= {ue_cfg['win_roas_threshold']:.2f}x` (`>= {int(ue_cfg['min_purchases_for_win'])}` purchases) · "
+        f"Attribution Window: `7d_click / 1d_view` (Meta default)."
+        if ue_ok
+        else "> [!WARNING] **Cannot judge profitability:** Unit economics (`COGS` / `gross_margin_pct`) are not configured in `brand/products.json`. Add your product costs before scaling spend. Attribution Window: `7d_click / 1d_view`."
+    )
+
     lines.extend(
         [
             "## 1. Executive Health, Unit Economics & Funnel Drop-Off",
             "",
-            f"> [!IMPORTANT] **Active Unit-Economics Thresholds (`brand/products.json`):** Gross Margin `{ue_cfg['gross_margin_pct']:.1f}%` · "
-            f"Expected RTO/Return `{ue_cfg['rto_pct']:.1f}%` · **Break-Even ROAS `{ue_cfg['break_even_roas']:.2f}x`** "
-            f"(**RTO-Adjusted Break-Even `{ue_cfg['rto_adjusted_break_even_roas']:.2f}x`**) · "
-            f"Scale Win `>= {ue_cfg['win_roas_threshold']:.2f}x` (`>= {int(ue_cfg['min_purchases_for_win'])}` purchases) · "
-            f"Target CPA `{CURRENCY}{ue_cfg['target_cpa']:,.2f}` · Leak Alert `>= {CURRENCY}{ue_cfg['leak_spend_threshold']:,.2f}` (`0` conv & `>= {int(ue_cfg['min_clicks_for_leak'])}` clicks).",
+            ue_banner,
             "",
             "| Metric | Value | Unit Economics / Funnel Rate |",
             "|---|---|---|",
             f"| Spend | {CURRENCY}{spend:,.2f} | Gross ROAS: {roas:.2f}x (Gross Rev: {CURRENCY}{rev:,.2f}) |",
-            f"| RTO-Adjusted Net Revenue | {CURRENCY}{net_rev:,.2f} | **Net ROAS: {net_roas:.2f}x** vs Break-Even `{ue_cfg['break_even_roas']:.2f}x` |",
-            f"| Impressions / Reach | {int(impr):,} / {int(reach):,} | Frequency: {freq:.2f} |",
+            f"| RTO-Adjusted Net Revenue | {CURRENCY}{net_rev:,.2f} | **Net ROAS: {net_roas:.2f}x**" + (f" vs Break-Even `{ue_cfg['break_even_roas']:.2f}x` |" if ue_ok else " (Break-Even: unconfigured) |"),
+            f"| Impressions / Reach | {int(impr):,} / {int(reach):,} | Frequency: {freq:.2f} (Threshold: `{fatigue_thresh:.1f}`) |",
             f"| Link Clicks | {int(clicks):,} | Link CTR: {ctr:.2f}% · CPM: {CURRENCY}{cpm:.2f} |",
-            f"| WhatsApp / Messaging Chats | {int(wa_chats):,} | Cost/Chat: {CURRENCY}{(spend / wa_chats):.2f} (Target <= {CURRENCY}{ue_cfg['target_cost_per_chat']:.2f}) |" if wa_chats > 0 else "| WhatsApp / Messaging Chats | 0 | — |",
+            f"| WhatsApp / Messaging Chats | {int(wa_chats):,} | Cost/Chat: {CURRENCY}{(spend / wa_chats):.2f} |" if wa_chats > 0 else "| WhatsApp / Messaging Chats | 0 | — |",
             f"| Landing Page Views (LPV) | {int(lpv):,} | Click -> LPV: {_pct(lpv, clicks)} |",
             f"| Add to Cart (ATC) | {int(atc):,} | LPV -> ATC: {_pct(atc, lpv)} |",
             f"| Initiate Checkout (IC) | {int(ic):,} | ATC -> IC: {_pct(ic, atc)} |",
-            f"| Purchases | {int(purch):,} | IC -> Purchase: {_pct(purch, ic)} (**CAC/CPA: {CURRENCY}{cac_cpa:.2f}** vs Target {CURRENCY}{ue_cfg['target_cpa']:.2f}) |" if purch > 0 else "| Purchases | 0 | IC -> Purchase: 0.00% |",
+            f"| Purchases (Meta Attributed) | {int(purch):,} | IC -> Purchase: {_pct(purch, ic)} (**CAC/CPA: {CURRENCY}{cac_cpa:.2f}**) |" if purch > 0 else "| Purchases (Meta Attributed) | 0 | IC -> Purchase: 0.00% |",
             "",
         ]
     )
 
-    fatigued = [a for a in ads if _num(a, "frequency") > 2.4]
+    if learning_adsets:
+        lines.append(f"> [!NOTE] **Learning-Phase AdSets ({len(learning_adsets)}):** `{', '.join(learning_adsets[:6])}` — avoid premature edits until learning stabilizes.")
+        lines.append("")
+
+    if os.path.exists("outputs/shopify_store_audit.md") and purch > 0:
+        lines.append("> [!NOTE] **Shopify Order Reconciliation:** Compare Meta-attributed purchases above against verified Shopify orders in `outputs/shopify_store_audit.md` (Meta's 7d-click/1d-view window can over-attribute vs. last-click Shopify UTM orders).")
+        lines.append("")
+
+    fatigued = [a for a in ads if _num(a, "frequency") > fatigue_thresh]
     if fatigued:
-        lines.append(f"> [!WARNING] **Creative Fatigue Alert:** {len(fatigued)} ad(s) have Frequency > 2.4.")
+        lines.append(f"> [!WARNING] **Creative Fatigue Alert:** {len(fatigued)} ad(s) have Frequency > {fatigue_thresh:.1f}.")
         lines.append("")
 
     wins: List[str] = []
@@ -553,14 +648,17 @@ def build_ads_markdown(
         "estimated_daily_spend": round(spend / max(1, days_window), 2),
         "gross_roas": round(roas, 2),
         "net_roas": round(net_roas, 2),
-        "break_even_roas": ue_cfg["break_even_roas"],
-        "rto_adjusted_break_even_roas": ue_cfg["rto_adjusted_break_even_roas"],
+        "break_even_roas": ue_cfg.get("break_even_roas"),
+        "rto_adjusted_break_even_roas": ue_cfg.get("rto_adjusted_break_even_roas"),
+        "target_cpa": ue_cfg.get("target_cpa"),
         "purchases": int(purch),
         "cac_cpa": round(cac_cpa, 2),
         "fatigued_ads_count": len(fatigued),
         "max_observed_frequency": round(max([_num(a, "frequency") for a in ads], default=freq), 2),
         "budget_leaks_count": len(leaks),
         "wins_count": len(wins),
+        "active_campaign_ids": active_campaign_ids,
+        "learning_adsets_count": len(learning_adsets),
     }
 
     if depth == "quick":

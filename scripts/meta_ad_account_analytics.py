@@ -1,8 +1,12 @@
 import os
 import json
-import requests
+import sys
 
-GRAPH_URL = "https://graph.facebook.com/v21.0"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from http_client import meta_graph_url, meta_paginate, request_with_retry  # noqa: E402
+
 AD_ACCOUNT_ID = "act_XXXXXXXXXXXX"  # Strictly ONLY this ad account as instructed
 
 
@@ -48,8 +52,7 @@ def fetch_insights(token, level="campaign", breakdowns=None, time_increment=None
     if time_increment:
         params["time_increment"] = time_increment
 
-    r = requests.get(f"{GRAPH_URL}/{ad_account_id}/insights", params=params).json()
-    return r.get("data", [])
+    return meta_paginate(f"{meta_graph_url()}/{ad_account_id}/insights", params=params, timeout=30)
 
 
 def main():
@@ -60,25 +63,28 @@ def main():
 
     print(f"Fetching full read-only analytics for {ad_account_id}...")
 
+    graph_base = meta_graph_url(env)
     # 1. Fetch all Campaigns metadata
-    r_camps = requests.get(
-        f"{GRAPH_URL}/{ad_account_id}/campaigns",
+    r_camps = meta_paginate(
+        f"{graph_base}/{ad_account_id}/campaigns",
         params={
             "fields": "id,name,status,effective_status,objective,created_time,start_time,stop_time,daily_budget,lifetime_budget",
             "limit": 100,
             "access_token": token
-        }
-    ).json().get("data", [])
+        },
+        timeout=30,
+    )
 
     # 2. Fetch all Ads + Creative metadata (to classify Static vs Video vs Carousel/Catalog)
-    r_ads = requests.get(
-        f"{GRAPH_URL}/{ad_account_id}/ads",
+    r_ads = meta_paginate(
+        f"{graph_base}/{ad_account_id}/ads",
         params={
             "fields": "id,name,status,campaign_id,adset_id,creative{id,name,object_type,object_story_spec,asset_feed_spec,effective_instagram_media_id,video_id,image_hash,thumbnail_url}",
             "limit": 100,
             "access_token": token
-        }
-    ).json().get("data", [])
+        },
+        timeout=30,
+    )
 
     # 3. Fetch Insights across all dimensions
     account_insights = fetch_insights(token, level="account", ad_account_id=ad_account_id)

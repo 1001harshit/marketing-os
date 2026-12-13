@@ -67,13 +67,24 @@ def _search_dir(directory: str, candidates: List[str]) -> Optional[str]:
 
 def _find_font_path(bold: Any = False, serif: bool = False) -> Optional[str]:
     typo = _load_typography_tokens()
+    role = "serif_display" if serif else ("heading" if bold else "body")
+    role_files = typo.get("role_files") or {}
+
+    # 0. Explicit role -> file mapping in brand_tokens.json (#15)
+    explicit_file = str(role_files.get(role) or "").strip()
+    if explicit_file:
+        cand = explicit_file if os.path.isabs(explicit_file) else os.path.join(FONT_DIR, explicit_file)
+        if os.path.exists(cand):
+            return cand
+        print(f"[FONT WARNING] Mapped font for role '{role}' not found at '{cand}'; falling back.")
+
     if serif:
         stack = str(typo.get("packaging_serif_font") or "Playfair Display, Cormorant Garamond")
         weight_suffixes = ["Bold", "SemiBold", "Regular"] if bold else ["Regular", "Medium", "Bold"]
         bundled_defaults = ["PlayfairDisplay.ttf", "InstrumentSerif-Italic.ttf"]
     else:
         stack_key = "heading_font" if bold else "body_font"
-        stack = str(typo.get(stack_key) or typo.get("heading_font") or "Poppins, Montserrat, Inter")
+        stack = str(typo.get(stack_key) or typo.get("heading_font") or "Montserrat, Poppins, Inter")
         if bold == "semi":
             weight_suffixes = ["SemiBold", "Medium", "Bold", "Regular"]
         elif bold:
@@ -92,25 +103,21 @@ def _find_font_path(bold: Any = False, serif: bool = False) -> Optional[str]:
     if hit:
         return hit
 
-    # 2. Any user-dropped custom .ttf/.otf in brand/assets/fonts/
-    if os.path.isdir(FONT_DIR):
-        custom_files = sorted(fn for fn in os.listdir(FONT_DIR) if fn.lower().endswith((".ttf", ".otf")))
-        if custom_files:
-            # Prefer matching serif/bold hints in filename if multiple exist
-            if bold:
-                for fn in custom_files:
-                    if "bold" in fn.lower():
-                        return os.path.join(FONT_DIR, fn)
-            return os.path.join(FONT_DIR, custom_files[0])
-
-    # 3. Bundled OFL fonts matching brand_tokens.json families or clean defaults
-    hit = _search_dir(BUNDLED_OFL_FONT_DIR, family_candidates + bundled_defaults)
+    # 2. Bundled OFL fonts matching brand_tokens.json families
+    hit = _search_dir(BUNDLED_OFL_FONT_DIR, family_candidates)
     if hit:
+        return hit
+
+    # 3. Fallback to bundled role defaults (warn that brand font family wasn't matched)
+    hit = _search_dir(BUNDLED_OFL_FONT_DIR, bundled_defaults)
+    if hit:
+        print(f"[FONT WARNING] No exact font file matched role '{role}' ({stack}); using bundled fallback '{os.path.basename(hit)}'.")
         return hit
 
     # 4. Linux container system font fallbacks
     for sys_font in SYSTEM_FONT_FALLBACKS:
         if os.path.exists(sys_font):
+            print(f"[FONT WARNING] Using system fallback font '{sys_font}' for role '{role}'.")
             return sys_font
     return None
 

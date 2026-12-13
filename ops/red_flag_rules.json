@@ -10,8 +10,11 @@
       "max_daily_spend": 500.0,
       "max_registered_daily_budget": 1000.0,
       "max_ad_frequency": 2.4,
+      "spend_spike_multiplier": 3.0,
+      "cpa_spike_multiplier": 1.5,
       "flag_below_break_even_roas": true,
-      "flag_budget_leaks": true
+      "flag_budget_leaks": true,
+      "flag_unapproved_active_campaigns": true
     },
     "channels": {
       "flag_failed_scheduled_posts": true,
