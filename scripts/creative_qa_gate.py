@@ -59,14 +59,18 @@ def run_deterministic_qa(
         for err in compliance_check.check_placeholder_tokens(copy_texts):
             failures.append(f"PLACEHOLDER_GUARD: {err}")
 
-    # 3. Official logo presence
+    # 3. Official logo presence (hard fail when QA'ing rendered images or when --require-logo is set)
     if studio_paths.BRAND_TOKENS_JSON.exists():
         tok = json.loads(studio_paths.BRAND_TOKENS_JSON.read_text(encoding="utf-8"))
         logo_rel = (tok.get("assets") or {}).get("logo_main", "brand/assets/logo/logo_main.png")
         if not (ROOT / logo_rel).exists():
-            warnings.append(f"Brand logo file not found at '{logo_rel}' (upload before rendering final creatives).")
+            msg = f"MISSING_LOGO: Brand logo not found at '{logo_rel}' (drop logo before final creatives)."
+            if image_paths or is_paid_ad:
+                failures.append(msg)
+            else:
+                warnings.append(msg)
 
-    # 4. Rendered image dimensions
+    # 4. Rendered image dimensions (hard Pass A failure if wrong size)
     for img_p in image_paths:
         p = Path(img_p) if Path(img_p).is_absolute() else ROOT / img_p
         if not p.exists():
@@ -74,7 +78,10 @@ def run_deterministic_qa(
             continue
         with Image.open(p) as im:
             if im.size not in VALID_DIMENSIONS:
-                warnings.append(f"IMAGE_SIZE: '{img_p}' is {im.size[0]}x{im.size[1]} (expected one of {sorted(VALID_DIMENSIONS)}).")
+                failures.append(
+                    f"WRONG_IMAGE_SIZE: '{img_p}' is {im.size[0]}x{im.size[1]} "
+                    f"(must be one of {sorted(VALID_DIMENSIONS)} — e.g. 1080x1350, 1080x1080, 1080x1920, or 1200x628)."
+                )
 
     # 5. Audio license check
     if audio_track:

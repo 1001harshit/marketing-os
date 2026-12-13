@@ -11,6 +11,7 @@ google-ads.yaml
 # Ephemeral Caches & Optional Local Agent Mirrors
 scratch/.pip-cache/
 __pycache__/
+.pytest_cache/
 *.pyc
 .claude/skills/
 

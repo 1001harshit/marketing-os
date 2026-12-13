@@ -1,7 +1,29 @@
 {
-  "version": "2.0",
-  "note": "Category-aware deterministic compliance & placeholder rules enforced by scripts/compliance_check.py. Waivers require a human-signed Approved record in ops/approvals.csv.",
-  "default_category": "skincare_haircare",
+  "version": "2.1",
+  "note": "Brand-agnostic deterministic compliance & placeholder rules enforced by scripts/compliance_check.py. Zero silent category default — industry category, regulatory region, verified claims, and custom banned phrases are collected during onboarding.",
+  "default_category": "",
+  "brand_regulatory_region": "",
+  "brand_verified_claims": [],
+  "universal_needs_evidence": [
+    {
+      "id": "CLINICAL_GRADE_CLAIM",
+      "pattern": "\\b(?:clinical[-\\s]*grade|clinically\\s+(?:proven|tested|validated)|medical[-\\s]*grade|doctor\\s+recommended|dermatologist\\s+recommended)\\b",
+      "reason": "Requires documented clinical study / testing certificate on file before use in ads.",
+      "safer_alternative": "Thoughtfully formulated for everyday use"
+    },
+    {
+      "id": "DERM_TESTED_CLAIM",
+      "pattern": "\\bdermatologically\\s+tested\\b|\\bhypoallergenic\\b",
+      "reason": "Requires documented patch-test / lab report on file for this SKU.",
+      "safer_alternative": "Gentle everyday formula"
+    },
+    {
+      "id": "PERCENT_EFFICACY_CLAIM",
+      "pattern": "\\b\\d{2,3}%\\s+(?:less|more|reduction|increase|faster|stronger)\\b",
+      "reason": "Quantified efficacy claim requires cited consumer/clinical test sample.",
+      "safer_alternative": "Noticeable results with consistent use"
+    }
+  ],
   "categories": {
     "skincare_haircare": {
       "allowed_examples": [
@@ -11,22 +33,10 @@
       ],
       "needs_evidence": [
         {
-          "id": "CLINICAL_GRADE_CLAIM",
-          "pattern": "\\b(?:clinical[-\\s]*grade|clinically\\s+(?:proven|tested|validated)|medical[-\\s]*grade|dermatologist\\s+recommended)\\b",
-          "reason": "Requires documented clinical study / testing certificate before use in ads.",
-          "safer_alternative": "Thoughtfully formulated for daily care"
-        },
-        {
-          "id": "DERM_TESTED_CLAIM",
-          "pattern": "\\bdermatologically\\s+tested\\b|\\bhypoallergenic\\b",
-          "reason": "Requires documented patch-test / lab report on file for this SKU.",
-          "safer_alternative": "Gentle everyday formula"
-        },
-        {
-          "id": "PERCENT_EFFICACY_CLAIM",
-          "pattern": "\\b\\d{2,3}%\\s+(?:less|more|reduction|increase|faster|stronger)\\b",
-          "reason": "Quantified efficacy claim requires cited consumer/clinical test sample.",
-          "safer_alternative": "Noticeably softer feel with consistent use"
+          "id": "SPF_PROTECTION_CLAIM",
+          "pattern": "\\bspf\\s*\\d+\\b|\\bpa\\+{1,4}\\b",
+          "reason": "Sun-protection ratings require lab SPF/PA testing certificates.",
+          "safer_alternative": "Daily protective skincare routine"
         }
       ]
     },
@@ -36,10 +46,23 @@
       ],
       "needs_evidence": [
         {
-          "id": "CLINICAL_GRADE_CLAIM",
-          "pattern": "\\b(?:clinical[-\\s]*grade|clinically\\s+(?:proven|tested)|doctor\\s+formulated|fda\\s+approved)\\b",
-          "reason": "Requires documented clinical/regulatory substantiation.",
+          "id": "REGULATORY_APPROVAL_CLAIM",
+          "pattern": "\\b(?:fda\\s+approved|fssai\\s+approved\\s+cure|doctor\\s+formulated)\\b",
+          "reason": "Requires documented regulatory approval/substantiation.",
           "safer_alternative": "Crafted with transparent daily ingredients"
+        }
+      ]
+    },
+    "food_beverage": {
+      "allowed_examples": [
+        "Made with whole ingredients and no artificial preservatives"
+      ],
+      "needs_evidence": [
+        {
+          "id": "NUTRITION_CLAIM",
+          "pattern": "\\b(?:zero\\s+sugar|sugar[-\\s]*free|high\\s+protein|keto\\s+certified)\\b",
+          "reason": "Nutrition label claims must match verified lab nutritional panel.",
+          "safer_alternative": "Check full nutritional label on pack"
         }
       ]
     },
@@ -68,6 +91,12 @@
           "safer_alternative": "Built to streamline recurring workflows"
         }
       ]
+    },
+    "other": {
+      "allowed_examples": [
+        "Transparent product features backed by real customer reviews"
+      ],
+      "needs_evidence": []
     }
   },
   "forbidden_regexes": [
@@ -93,7 +122,7 @@
       "id": "MIRACLE_OVERNIGHT_CLAIM",
       "pattern": "\\b(?:miracle\\s+cure|instant\\s+permanent|overnight\\s+cure|clinically\\s+proven\\s+to\\s+cure)\\b",
       "reason": "Prohibited unsubstantiated miracle / overnight cure claim.",
-      "safer_alternative": "Designed for consistent daily care"
+      "safer_alternative": "Designed for consistent daily use"
     }
   ],
   "banned_phrases": [

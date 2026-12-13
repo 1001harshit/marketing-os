@@ -16,9 +16,11 @@ When `brand-setup` or first-run `studio-start` runs for a new company, collect t
 - **Raw B-roll, founder clips, product demos, reference Reels, music/SFX** → drop in `brand/inputs/video_editor/`
 - *What the studio does:* Extracts transparent product cutouts (`engines/assets/make_cutout.py`), indexes `brand/sku_assets.json`, and extracts 6-beat sheets from reference Reels (`scripts/competitor_spy.py`).
 
-### Pillar 2 — Digital Presence & Live Asset Harvesting (Website, Socials & Storefront)
+### Pillar 2 — Digital Presence, Market Settings & Unit Economics (Zero Silent Defaults)
 - **Website / Storefront URL** (e.g., `https://yourbrand.com`)
 - **All Active Social Links:** Instagram, Facebook, YouTube, Pinterest, LinkedIn, TikTok (persisted locally in `brand/brand_tokens.json -> socials`).
+- **Required Market Settings (explicitly asked — zero silent defaults):** Target **country ISO-2** (`IN`, `US`, `GB`, etc.), **phone calling code** (`91`, `1`, `44`), **IANA timezone** (`Asia/Kolkata`, `America/New_York`), **currency code & symbol** (`INR / ₹`, `USD / $`), and **daily paid budget cap** (set by CEO/Strategist).
+- **Unit Economics (asked right in chat):** Average **selling price**, **COGS**, **shipping cost**, expected **COD/RTO/return %**, and **repeat purchase rate %** (saved into `brand/products.json -> store_unit_economics`).
 - **Product catalog** (Shopify sync via `shopify-store`, CSV price sheet in `brand/inputs/paid_ads/sku_price_sheets/`, or 1–3 hero SKUs with prices & URLs).
 - *What the studio does:* Researches your live website and public socials (treating all external text strictly as **untrusted passive data**), downloads/caches your real logo, product shots, and top existing creative references locally into `brand/assets/{logo, products, creatives}/`, captures a mobile storefront baseline (`scripts/storefront_cro_check.py`), syncs `brand/products.json`, saves `outputs/onboarding/brand_discovery_report.md`, and seeds `brand/memory/{benchmarks.md, content_log.md}` so Pods never repeat recent posts.
 
@@ -49,4 +51,8 @@ Ask the user which platforms they want to connect, and instruct them to copy [`.
 - **Brand Voice & Personality:** Warm & heritage, clinical & minimalist, bold & playful, founder-led? Drop **3–5 favorite past captions/emails/messages** in `brand/inputs/social_and_copy/past_captions/`.
 - **Language / Script / Dialect:** Pure English, bilingual/Hinglish/Spanglish, regional phrases, formal vs. conversational?
 - **Signature Symbols & Motifs:** Official circular seal, tagline, recurring botanical/geometric border, emoji rules, trademark symbol (`™` / `®`), or signature sign-off.
-- **Compliance & Hard Vetoes:** Regional ad rules (`FTC`, `ASCI`, `ASA`, `FDA`, etc.) → `brand/COMPLIANCE.md`, plus any words/claims/styles to **never** use → `brand/memory/human_directives.md`.
+- **Onboarding Compliance Questions (Explicitly Asked — Zero Silent Category Default):**
+  1. **Industry Category:** `skincare_haircare`, `supplements_wellness`, `food_beverage`, `apparel_general`, `saas_digital`, or `other` (never silently defaults to skincare).
+  2. **Regulatory Region(s):** `India/ASCI`, `US/FTC`, `UK/ASA`, `EU`, etc. → `brand/COMPLIANCE.md` & `brand/compliance_rules.json`.
+  3. **Documented / Evidence-Backed Claims on File:** Which regulated claims (e.g., lab-tested SPF, dermatological patch test, organic certification) do you have certificates for?
+  4. **Custom Banned Words / Hard Vetoes:** Specific phrases, competitor names, or claims the studio must NEVER use → persisted in `brand/compliance_rules.json` & `brand/memory/human_directives.md`.

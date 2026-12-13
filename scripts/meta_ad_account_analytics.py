@@ -6,6 +6,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 from http_client import meta_graph_url, meta_paginate, request_with_retry  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
 AD_ACCOUNT_ID = "act_XXXXXXXXXXXX"  # Strictly ONLY this ad account as instructed
 
@@ -55,15 +56,48 @@ def fetch_insights(token, level="campaign", breakdowns=None, time_increment=None
     return meta_paginate(f"{meta_graph_url()}/{ad_account_id}/insights", params=params, timeout=30)
 
 
+def resolve_currency_prefix(env, token="", ad_account_id="", graph_base=""):
+    """Resolve display currency with zero silent '$' default."""
+    tokens = {}
+    if studio_paths.BRAND_TOKENS_JSON.exists():
+        try:
+            with open(studio_paths.BRAND_TOKENS_JSON, "r", encoding="utf-8") as f:
+                tokens = json.load(f)
+        except Exception:
+            tokens = {}
+    market = tokens.get("market") or {}
+    sym = (
+        str(market.get("currency_symbol") or tokens.get("currency_symbol") or "").strip()
+        or str(env.get("BRAND_CURRENCY_SYMBOL") or os.getenv("BRAND_CURRENCY_SYMBOL") or "").strip()
+    )
+    if sym:
+        return sym
+    code = (
+        str(market.get("currency_code") or tokens.get("currency_code") or "").strip().upper()
+        or str(env.get("BRAND_CURRENCY_CODE") or os.getenv("BRAND_CURRENCY_CODE") or "").strip().upper()
+    )
+    if not code and token and ad_account_id and "XXXX" not in ad_account_id and graph_base:
+        try:
+            res = request_with_retry(
+                "GET",
+                f"{graph_base}/{ad_account_id}",
+                params={"fields": "currency", "access_token": token},
+                timeout=20,
+            ).json()
+            code = str(res.get("currency") or "").strip().upper()
+        except Exception:
+            code = ""
+    return f"{code} " if code else ""
+
+
 def main():
     env = load_env()
     token = env.get("META_ACCESS_TOKEN", "")
     ad_account_id = env.get("META_AD_ACCOUNT_ID") or os.getenv("META_AD_ACCOUNT_ID", AD_ACCOUNT_ID)
-    cur = env.get("BRAND_CURRENCY_SYMBOL") or os.getenv("BRAND_CURRENCY_SYMBOL", "$")
+    graph_base = meta_graph_url(env)
+    cur = resolve_currency_prefix(env, token=token, ad_account_id=ad_account_id, graph_base=graph_base)
 
     print(f"Fetching full read-only analytics for {ad_account_id}...")
-
-    graph_base = meta_graph_url(env)
     # 1. Fetch all Campaigns metadata
     r_camps = meta_paginate(
         f"{graph_base}/{ad_account_id}/campaigns",
@@ -114,8 +148,8 @@ def main():
         "campaign_region_breakdown": camp_region_insights
     }
 
-    os.makedirs("outputs", exist_ok=True)
-    out_json = f"outputs/{ad_account_id}_full_analytics.json"
+    studio_paths.OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_json = str(studio_paths.OUTPUTS_DIR / f"{ad_account_id}_full_analytics.json")
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(full_report, f, indent=2, ensure_ascii=False)
     print(f"[OK] Saved raw analytics JSON -> {out_json}")

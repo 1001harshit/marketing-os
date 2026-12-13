@@ -1,0 +1,6 @@
+# Codex CLI Safety Configuration — Marketing OS
+# Enforces interactive human approval before executing live send/publish/spend commands
+# and restricts filesystem writes to the workspace.
+
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"

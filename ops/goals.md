@@ -5,7 +5,7 @@
 ## 1. North Star Objectives
 - **Primary Goal:** _e.g. Profitable first-time customer orders + repeat purchases_
 - **Target Channels:** _e.g. Meta Paid Ads (Website / Messaging), Instagram & Facebook Organic, Shopify CRO, Optional WhatsApp Retention_
-- **Monthly Paid Media Envelope:** _e.g. $1,500/month ($50/day) — all campaigns staged `PAUSED` (`T3`) until explicit Owner sign-off (`T4`)_
+- **Daily Budget Cap:** _Unset — CEO/Strategist sets per brand/campaign with explicit ISO-4217 currency (e.g., `Daily Budget Cap: 1500 INR` or `Daily Budget Cap: 50 USD`). All campaigns are staged `PAUSED` until explicit sign-off._
 
 ## 2. Storefront & Funnel Guardrails
 - **Pricing Accuracy Gate:** `pricing_bugs_count == 0` in `brand/products.json` before sending paid traffic.

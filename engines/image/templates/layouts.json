@@ -1,13 +1,16 @@
 {
-  "version": "1.0",
-  "cooldown_days": 30,
+  "version": "2.0",
+  "selection_mode": "user_and_ai_modular",
+  "enforce_lockout": false,
+  "advisory_avoid_repeat_last_n_posts": 5,
   "min_font_px": 21,
+  "notes": "User and AI decide freely whether to keep one consistent layout across a series or mix compositions. Advisory variety helper only suggests layouts not used in the last N posts — never locks out a user choice.",
   "families": [
     {
       "id": "hero_editorial",
       "label": "Hero Editorial Product + Callouts",
       "hallmark_seed": "08-photographic",
-      "renderer": "design_1",
+      "renderer": "hero_editorial",
       "style": "editorial_clean",
       "best_for": ["product_launch", "ingredient_spotlight"]
     },
@@ -15,7 +18,7 @@
       "id": "split_comparison",
       "label": "Split Us-vs-Regular Comparison",
       "hallmark_seed": "15-split-studio",
-      "renderer": "design_2",
+      "renderer": "split_comparison",
       "style": "editorial_clean",
       "best_for": ["mistake_hook", "objection_buster"]
     },
@@ -23,33 +26,33 @@
       "id": "ritual_steps",
       "label": "3-Step Routine Split Panel",
       "hallmark_seed": "14-narrative-workflow",
-      "renderer": "design_3",
+      "renderer": "ritual_steps",
       "style": "editorial_clean",
       "best_for": ["how_to", "daily_ritual"]
     },
     {
-      "id": "dark_spotlight",
-      "label": "Dark Studio Spotlight Hero",
-      "hallmark_seed": "03-marquee-hero",
-      "renderer": "design_1",
-      "style": "dark_glow",
-      "best_for": ["premium_hero", "retargeting"]
-    },
-    {
       "id": "stat_callout",
-      "label": "Stat-Led Clean Proof Card",
+      "label": "Stat-Led Review & Proof Card",
       "hallmark_seed": "04-stat-led",
-      "renderer": "design_1",
+      "renderer": "stat_callout",
       "style": "editorial_clean",
-      "best_for": ["social_proof", "offer_highlight"]
+      "best_for": ["social_proof", "offer_highlight", "testimonials"]
     },
     {
       "id": "minimal_product_poster",
-      "label": "Minimal Type Specimen + Product",
+      "label": "Minimal Type Specimen + Product Plinth",
       "hallmark_seed": "17-type-specimen",
-      "renderer": "design_3",
+      "renderer": "minimal_product_poster",
       "style": "editorial_clean",
-      "best_for": ["brand_awareness", "carousel_cover"]
+      "best_for": ["brand_awareness", "carousel_cover", "editorial_feed"]
+    },
+    {
+      "id": "dark_spotlight",
+      "label": "Dark Studio Spotlight + 3-Spec Strip",
+      "hallmark_seed": "03-marquee-hero",
+      "renderer": "dark_spotlight",
+      "style": "dark_glow",
+      "best_for": ["premium_hero", "retargeting", "paid_static_ad"]
     }
   ]
 }

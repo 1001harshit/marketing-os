@@ -16,14 +16,23 @@
     "linkedin": "",
     "tiktok": ""
   },
+  "market": {
+    "country_iso2": "",
+    "calling_code": "",
+    "timezone": "",
+    "currency_code": "",
+    "currency_symbol": "",
+    "daily_budget_cap": null
+  },
   "default_country": "",
+  "default_country_code": "",
   "design_style": "editorial_clean",
   "language": "English",
   "signature_symbol": "",
-  "phone_whatsapp": "+1 555-010-0000",
-  "currency_symbol": "$",
-  "currency_code": "USD",
-  "free_shipping_threshold": 50,
+  "phone_whatsapp": "",
+  "currency_symbol": "",
+  "currency_code": "",
+  "free_shipping_threshold": null,
   "welcome_coupon": "WELCOME10",
   "colors": {
     "logo_seal_dark": "#14171A",

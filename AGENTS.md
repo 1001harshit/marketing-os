@@ -77,3 +77,9 @@ Or simply open this repository in your AI agent and type **`start`** — `studio
 | **OpenAI Codex** | [`AGENTS.md`](AGENTS.md) | `.agents/skills/` (native) | Works automatically |
 
 Optional connectors & MCP setup: [`docs/MCP_AND_CONNECTORS.md`](docs/MCP_AND_CONNECTORS.md).
+
+
+## Tool-Permission & Governance Protection (Codex / Claude Code / Antigravity)
+- **Protected Governance Files (NEVER self-modify):** AI agents must NEVER edit or overwrite `.claude/settings.json`, `.codex/config.toml`, `ops/approvals.csv`, or `scripts/human_gate.py`.
+- **No Inline Bypass:** NEVER use `python -c`, `bash -c`, or ad-hoc inline scripts to invoke `whatsapp_repurchase`, `meta_organic_scheduler`, `meta_ads_campaign_builder`, or `meta_mcp_server` write functions. Always run the documented CLI commands so the host AI tool's human confirmation prompt (`approval_policy = "on-request"` in `.codex/config.toml` / `.claude/settings.json`) fires.
+- **20-Minute Single-Item Approval TTL:** Every live send/publish/spend command requires ONE exact item ID, matching `--content-hash`, and a fresh timestamp (`<= 20 minutes`).

@@ -22,6 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from untrusted_data import sanitize_external_text, wrap_untrusted_payload  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
 
 def _load_env_key(key: str) -> str:
@@ -160,7 +161,7 @@ def main() -> int:
     parser.add_argument("--country", default="", help="ISO country code for Ad Library (default: AD_LIBRARY_COUNTRY env or ALL)")
     parser.add_argument("--min-days", type=int, default=30)
     parser.add_argument("--live", action="store_true", help="Allow live Apify API call if APIFY_TOKEN present in .env")
-    parser.add_argument("--out-dir", default="outputs/strategy/spy")
+    parser.add_argument("--out-dir", default=str(studio_paths.STRATEGY_SPY_DIR))
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir) if Path(args.out_dir).is_absolute() else ROOT / args.out_dir

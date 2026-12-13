@@ -28,7 +28,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from compliance_check import assert_copy_compliant, assert_not_placeholder  # noqa: E402
-from http_client import meta_graph_url, request_with_retry, upload_file_bytes  # noqa: E402
+from http_client import AmbiguousDeliveryError, meta_graph_url, request_with_retry, upload_file_bytes  # noqa: E402
 from human_gate import compute_content_hash, require_single_item_approval  # noqa: E402
 import paths as studio_paths  # noqa: E402
 
@@ -245,6 +245,47 @@ def publish_facebook(
     return f"FB:{res.get('post_id') or res.get('id')}"
 
 
+def reconcile_recent_facebook_post(
+    page_id: str,
+    page_token: str,
+    caption: str,
+    *,
+    mode: str = "live",
+    graph_url: str = "https://graph.facebook.com/v22.0",
+    lookback_seconds: int = 300,
+) -> str:
+    """Read-only double-check after AmbiguousDeliveryError to see if Facebook already created the post."""
+    if not page_id or not page_token or page_id.startswith("<"):
+        return ""
+    edge = "scheduled_posts" if mode == "scheduled" else "posts"
+    try:
+        res = request_with_retry(
+            "GET",
+            f"{graph_url}/{page_id}/{edge}",
+            params={"fields": "id,message,created_time", "limit": 10, "access_token": page_token},
+            timeout=20,
+        ).json()
+    except Exception:
+        return ""
+    want = (caption or "").strip()
+    now_ts = time.time()
+    for item in res.get("data") or []:
+        msg = (item.get("message") or "").strip()
+        if not msg or msg != want:
+            continue
+        created_raw = str(item.get("created_time") or "").strip()
+        if created_raw:
+            try:
+                dt_obj = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                if abs(now_ts - dt_obj.timestamp()) > lookback_seconds:
+                    continue
+            except Exception:
+                pass
+        if item.get("id"):
+            return f"FB:{item['id']}"
+    return ""
+
+
 def publish_instagram(
     ig_user_id: str,
     token: str,
@@ -286,22 +327,110 @@ def publish_instagram(
     return f"IG:{p_res['id']}"
 
 
-def execute_publish_approved(
+def execute_publish_due_ig(
     post_id: str,
     *,
     content_hash: str,
     dry_run: bool = False,
     queue_csv: str = QUEUE_CSV,
     env: Optional[Dict[str, str]] = None,
-    fb_publisher=publish_facebook,
     ig_publisher=publish_instagram,
     id_discoverer=discover_meta_ids,
 ) -> Dict[str, Any]:
-    """Publish or schedule an approved post, saving per-platform IDs immediately and recording FAILED + error on failure."""
+    """Publish a previously queued Instagram post (`IG_QUEUED_FOR_SCHEDULED_TIME`) once its scheduled time has arrived."""
     rows = read_queue(queue_csv)
     target = next((r for r in rows if r.get("post_id") == post_id), None)
     if not target:
         raise KeyError(f"Post ID '{post_id}' not found in {queue_csv}")
+    if target.get("approval_status") != "IG_QUEUED_FOR_SCHEDULED_TIME":
+        raise ValueError(f"Post '{post_id}' status is '{target.get('approval_status')}', expected 'IG_QUEUED_FOR_SCHEDULED_TIME'.")
+    if target.get("ig_post_id"):
+        return {"post_id": post_id, "status": "ALREADY_PUBLISHED_IG", "ig_post_id": target["ig_post_id"]}
+
+    e = env if env is not None else load_env()
+    tz_default = resolve_brand_timezone(e)
+    sched_raw = target.get("scheduled_time") or ""
+    sched_ts = parse_schedule_to_unix(sched_raw, tz_default)
+    now_ts = int(time.time())
+    if sched_ts and sched_ts > now_ts + 60:
+        mins_left = int((sched_ts - now_ts) / 60)
+        raise ValueError(f"Post '{post_id}' is not due yet ({mins_left} min remaining until '{sched_raw}').")
+
+    caption = target.get("caption", "")
+    assert_copy_compliant([caption], context=f"Due IG publish ({post_id})")
+    expected_hash = post_payload_fingerprint(target)
+    if not dry_run:
+        # Allow scheduled posts to execute after their scheduled wait while still verifying exact payload hash!
+        if not content_hash or content_hash.strip().lower() != expected_hash.lower():
+            raise PermissionError(
+                f"Content hash mismatch for due IG post '{post_id}'. Pass --content-hash {expected_hash}."
+            )
+
+    token = e.get("META_ACCESS_TOKEN", "")
+    graph_url = meta_graph_url(e)
+    _, _, ig_id = id_discoverer(token, e) if (token and not dry_run) else ("", "", "<IG_USER_ID>")
+    media_type = target.get("media_type", "IMAGE")
+    public_urls = [u.strip() for u in (target.get("public_media_url") or "").split(",") if u.strip()]
+
+    if dry_run:
+        return {"post_id": post_id, "status": "IG_DUE_DRYRUN_READY", "ig_id": ig_id}
+
+    target["approval_status"] = "IG_PUBLISHING"
+    target["preview_notes"] = f"IG publish in flight at {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+    write_queue(rows, queue_csv)
+    try:
+        ig_post_id = ig_publisher(ig_id, token, media_type, public_urls, caption, graph_url=graph_url)
+        target["ig_post_id"] = ig_post_id
+        target["meta_post_ids"] = ";".join(x for x in [target.get("fb_post_id", ""), ig_post_id] if x)
+        target["approval_status"] = "PUBLISHED"
+        target["preview_notes"] = f"Published queued IG post at {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+        write_queue(rows, queue_csv)
+        return {"post_id": post_id, "status": "PUBLISHED", "fb_post_id": target.get("fb_post_id", ""), "ig_post_id": ig_post_id}
+    except AmbiguousDeliveryError as exc:
+        target["approval_status"] = "IG_UNKNOWN_VERIFY_IN_META"
+        target["preview_notes"] = f"UNKNOWN (IG timeout/drop — verify in Instagram before retrying): {exc}"
+        write_queue(rows, queue_csv)
+        raise
+    except Exception as exc:
+        target["approval_status"] = "FAILED"
+        target["preview_notes"] = f"FAILED (IG due publish): {exc}"
+        write_queue(rows, queue_csv)
+        raise
+
+
+def execute_publish_approved(
+    post_id: str,
+    *,
+    content_hash: str,
+    dry_run: bool = False,
+    publish_now_if_under_10m: bool = False,
+    queue_csv: str = QUEUE_CSV,
+    env: Optional[Dict[str, str]] = None,
+    fb_publisher=publish_facebook,
+    ig_publisher=publish_instagram,
+    id_discoverer=discover_meta_ids,
+    fb_reconciler=reconcile_recent_facebook_post,
+) -> Dict[str, Any]:
+    """Publish or schedule an approved post, writing in-flight state BEFORE POST and reconciling on ambiguous drops."""
+    rows = read_queue(queue_csv)
+    target = next((r for r in rows if r.get("post_id") == post_id), None)
+    if not target:
+        raise KeyError(f"Post ID '{post_id}' not found in {queue_csv}")
+
+    cur_status = str(target.get("approval_status") or "").strip().upper()
+    if cur_status == "PUBLISHED":
+        return {
+            "post_id": post_id,
+            "status": "ALREADY_PUBLISHED",
+            "fb_post_id": target.get("fb_post_id", ""),
+            "ig_post_id": target.get("ig_post_id", ""),
+            "results": ["ALREADY_PUBLISHED"],
+        }
+    if cur_status in {"FB_PUBLISHING", "FB_UNKNOWN_VERIFY_IN_META", "IG_PUBLISHING", "IG_UNKNOWN_VERIFY_IN_META"} and not dry_run:
+        raise RuntimeError(
+            f"Refusing to double-post '{post_id}': current status is '{cur_status}'. "
+            "Verify in Meta Business Suite first and record the post ID or clear the unknown state explicitly."
+        )
 
     caption = target.get("caption", "")
     assert_copy_compliant([caption], context=f"Organic publish ({post_id})")
@@ -311,7 +440,9 @@ def execute_publish_approved(
     sched_raw = target.get("scheduled_time") or ""
     sched_ts = parse_schedule_to_unix(sched_raw, tz_default)
     platforms = (target.get("platforms") or "IG+FB").upper()
-    is_future = bool(sched_ts and sched_ts > int(time.time()) + 60)
+    now_ts = int(time.time())
+    is_future = bool(sched_ts and sched_ts > now_ts + 60)
+    is_short_fb_window = bool(sched_ts and now_ts + 60 < sched_ts < now_ts + 600)
 
     expected_hash = post_payload_fingerprint(target)
     if not dry_run:
@@ -332,46 +463,85 @@ def execute_publish_approved(
 
     results: List[str] = []
     try:
-        # 1. Facebook: publish or schedule natively, saving fb_post_id immediately (#5)
+        # 1. Facebook: handle Meta's 10-min minimum scheduled_publish_time window gracefully
         if "FB" in platforms and not target.get("fb_post_id"):
-            if dry_run:
-                results.append(f"FB_DRYRUN:{'scheduled' if is_future else 'live'}")
-            else:
-                fb_id = fb_publisher(
-                    page_id, page_tok, media_type, local_paths, caption,
-                    mode="scheduled" if is_future else "live",
-                    schedule_unix=sched_ts,
-                    graph_url=graph_url,
+            if is_short_fb_window and not publish_now_if_under_10m:
+                target["approval_status"] = "QUEUED_SHORT_WINDOW"
+                target["preview_notes"] = (
+                    f"Scheduled time '{sched_raw}' is 1-10 min ahead (Meta FB API requires >=10 min for native scheduling). "
+                    "Wait until scheduled time or re-run with --publish-now-if-under-10m."
                 )
+                write_queue(rows, queue_csv)
+                return {
+                    "post_id": post_id,
+                    "status": "QUEUED_SHORT_WINDOW",
+                    "fb_post_id": "",
+                    "ig_post_id": target.get("ig_post_id", ""),
+                    "results": ["FB_QUEUED_SHORT_WINDOW"],
+                }
+            fb_mode = "live" if (not is_future or (is_short_fb_window and publish_now_if_under_10m)) else "scheduled"
+            if dry_run:
+                results.append(f"FB_DRYRUN:{fb_mode}")
+            else:
+                # Persist FB_PUBLISHING BEFORE HTTP POST so crashes/drops NEVER silently double-post (#4, #6)
+                target["approval_status"] = "FB_PUBLISHING"
+                target["preview_notes"] = f"Facebook {fb_mode} publish in flight..."
+                write_queue(rows, queue_csv)
+                try:
+                    fb_id = fb_publisher(
+                        page_id, page_tok, media_type, local_paths, caption,
+                        mode=fb_mode,
+                        schedule_unix=sched_ts if fb_mode == "scheduled" else None,
+                        graph_url=graph_url,
+                    )
+                except AmbiguousDeliveryError as amb_exc:
+                    found_fb = fb_reconciler(page_id, page_tok, caption, mode=fb_mode, graph_url=graph_url)
+                    if found_fb:
+                        fb_id = found_fb
+                    else:
+                        target["approval_status"] = "FB_UNKNOWN_VERIFY_IN_META"
+                        target["preview_notes"] = f"UNKNOWN (FB drop/timeout — verify in Facebook before retrying): {amb_exc}"
+                        write_queue(rows, queue_csv)
+                        raise
                 target["fb_post_id"] = fb_id
                 target["meta_post_ids"] = ";".join(x for x in [target.get("fb_post_id", ""), target.get("ig_post_id", "")] if x)
                 write_queue(rows, queue_csv)  # Immediate persistence before IG call!
                 results.append(fb_id)
 
-        # 2. Instagram: NEVER publish early when scheduled in the future; queue IG while keeping FB scheduled (#5)
+        # 2. Instagram: NEVER publish early when scheduled in the future; queue IG for publish-due-ig
         if "IG" in platforms and not target.get("ig_post_id"):
-            if is_future:
+            if is_future and not (is_short_fb_window and publish_now_if_under_10m):
                 target["approval_status"] = "IG_QUEUED_FOR_SCHEDULED_TIME"
                 target["preview_notes"] = (
                     f"FB scheduled natively ({target.get('fb_post_id') or 'none'}); "
-                    f"IG held until {sched_raw} (Instagram Graph API lacks native future scheduling)."
+                    f"IG held until {sched_raw}. Run --action publish-due-ig --post-id {post_id} --content-hash {expected_hash} at scheduled time."
                 )
                 write_queue(rows, queue_csv)
                 results.append("IG_QUEUED_FOR_SCHEDULED_TIME")
             elif dry_run:
                 results.append("IG_DRYRUN:live")
             else:
-                ig_post_id = ig_publisher(ig_id, token, media_type, public_urls, caption, graph_url=graph_url)
+                target["approval_status"] = "IG_PUBLISHING"
+                target["preview_notes"] = "Instagram live publish in flight..."
+                write_queue(rows, queue_csv)
+                try:
+                    ig_post_id = ig_publisher(ig_id, token, media_type, public_urls, caption, graph_url=graph_url)
+                except AmbiguousDeliveryError as amb_ig:
+                    target["approval_status"] = "IG_UNKNOWN_VERIFY_IN_META"
+                    target["preview_notes"] = f"UNKNOWN (IG drop/timeout — verify in Instagram before retrying): {amb_ig}"
+                    write_queue(rows, queue_csv)
+                    raise
                 target["ig_post_id"] = ig_post_id
                 target["meta_post_ids"] = ";".join(x for x in [target.get("fb_post_id", ""), target.get("ig_post_id", "")] if x)
                 target["approval_status"] = "PUBLISHED"
                 write_queue(rows, queue_csv)
                 results.append(ig_post_id)
-        elif not is_future and not dry_run:
+        elif (not is_future or (is_short_fb_window and publish_now_if_under_10m)) and not dry_run:
             target["approval_status"] = "PUBLISHED"
             write_queue(rows, queue_csv)
+    except AmbiguousDeliveryError:
+        raise
     except Exception as exc:
-        # Record FAILED + error in queue CSV so red_flag_watch detects it (#12) while keeping any saved fb_post_id (#5)
         target["approval_status"] = "FAILED"
         target["preview_notes"] = f"FAILED: {exc}"
         write_queue(rows, queue_csv)
@@ -388,7 +558,7 @@ def execute_publish_approved(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Hardened Instagram & Facebook Organic Scheduler.")
-    parser.add_argument("--action", required=True, choices=["stage", "push-fb-draft", "publish-approved"])
+    parser.add_argument("--action", required=True, choices=["stage", "push-fb-draft", "publish-approved", "publish-due-ig"])
     parser.add_argument("--post-id", default="")
     parser.add_argument("--content-hash", default="", help="12-char SHA-256 hash shown when staged")
     parser.add_argument("--sku-id", default="hero-product-a")
@@ -398,6 +568,7 @@ def main() -> int:
     parser.add_argument("--public-url", default="")
     parser.add_argument("--caption", default="")
     parser.add_argument("--schedule-time", default="")
+    parser.add_argument("--publish-now-if-under-10m", action="store_true", help="Publish immediately if a scheduled post drifted into Meta's <10 min window")
     parser.add_argument("--confirm-live", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -411,7 +582,13 @@ def main() -> int:
             raise ValueError("--media-path and --caption are required for stage / push-fb-draft.")
         assert_copy_compliant([args.caption], context=f"Organic post stage ({args.sku_id})")
         if args.schedule_time:
-            parse_schedule_to_unix(args.schedule_time, tz_default)
+            sched_ts = parse_schedule_to_unix(args.schedule_time, tz_default)
+            now_ts = int(time.time())
+            if sched_ts and "FB" in args.platforms.upper() and (now_ts + 60 < sched_ts < now_ts + 600):
+                raise ValueError(
+                    "Facebook API requires scheduled posts to be at least 10 minutes in the future (10 min to 30 days). "
+                    "Either schedule >= 15 minutes ahead, or omit --schedule-time to publish immediately upon approval."
+                )
         post_id = f"POST-{int(time.time())}"
         row = {
             "post_id": post_id,
@@ -442,7 +619,22 @@ def main() -> int:
             raise ValueError("--post-id is required for publish-approved.")
         if not args.confirm_live and not args.dry_run:
             raise PermissionError("Refusing live publish: pass --confirm-live --content-hash <HASH> or --dry-run.")
-        out = execute_publish_approved(args.post_id, content_hash=args.content_hash, dry_run=args.dry_run, env=env)
+        out = execute_publish_approved(
+            args.post_id,
+            content_hash=args.content_hash,
+            dry_run=args.dry_run,
+            publish_now_if_under_10m=args.publish_now_if_under_10m,
+            env=env,
+        )
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.action == "publish-due-ig":
+        if not args.post_id:
+            raise ValueError("--post-id is required for publish-due-ig.")
+        if not args.confirm_live and not args.dry_run:
+            raise PermissionError("Refusing live IG publish: pass --confirm-live --content-hash <HASH> or --dry-run.")
+        out = execute_publish_due_ig(args.post_id, content_hash=args.content_hash, dry_run=args.dry_run, env=env)
         print(json.dumps(out, indent=2))
         return 0
 

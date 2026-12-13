@@ -7,8 +7,9 @@
       "require_hero_sku_assets": true
     },
     "paid_media": {
-      "max_daily_spend": 500.0,
-      "max_registered_daily_budget": 1000.0,
+      "currency_code": "",
+      "max_daily_spend": null,
+      "max_registered_daily_budget": null,
       "max_ad_frequency": 2.4,
       "spend_spike_multiplier": 3.0,
       "cpa_spike_multiplier": 1.5,

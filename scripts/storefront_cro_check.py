@@ -62,7 +62,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Headless Chromium Mobile Storefront CRO Checker")
     parser.add_argument("--url", default="", help="Live storefront/PDP URL to capture")
     parser.add_argument("--html-file", default="", help="Local HTML prototype file to capture")
-    parser.add_argument("--out-png", default="outputs/shopify/mobile_cro_snapshot.png")
+    parser.add_argument("--out-png", default=str(studio_paths.SHOPIFY_CRO_SNAPSHOT_PNG))
     args = parser.parse_args()
 
     out_png = Path(args.out_png) if Path(args.out_png).is_absolute() else ROOT / args.out_png

@@ -41,7 +41,8 @@ def load_compliance_rules(rules_path: Path = DEFAULT_RULES_PATH) -> Dict[str, An
     if rules_path.exists():
         return json.loads(rules_path.read_text(encoding="utf-8"))
     return {
-        "default_category": "skincare_haircare",
+        "default_category": "",
+        "universal_needs_evidence": [],
         "categories": {},
         "forbidden_regexes": [],
         "banned_phrases": [],
@@ -51,17 +52,19 @@ def load_compliance_rules(rules_path: Path = DEFAULT_RULES_PATH) -> Dict[str, An
 
 
 def resolve_brand_category(rules: Dict[str, Any], category: str = "") -> str:
-    if category:
-        return category
+    """Resolve explicit compliance category from CLI -> brand_tokens.json. NEVER silently defaults to skincare."""
+    if (category or "").strip():
+        return category.strip()
     if DEFAULT_TOKENS_JSON.exists():
         try:
             tok = json.loads(DEFAULT_TOKENS_JSON.read_text(encoding="utf-8"))
-            cat = str(tok.get("compliance_category") or "").strip()
+            comp = tok.get("compliance") or {}
+            cat = str(comp.get("category") or tok.get("compliance_category") or "").strip()
             if cat:
                 return cat
         except Exception:
             pass
-    return str(rules.get("default_category") or "skincare_haircare")
+    return str(rules.get("default_category") or "").strip()
 
 
 def verify_human_waiver(waiver_approval_id: str, approvals_csv: Path = DEFAULT_APPROVALS_CSV) -> bool:
@@ -84,10 +87,12 @@ def check_copy_compliance(
     rules_path: Path = DEFAULT_RULES_PATH,
     category: str = "",
 ) -> List[Dict[str, str]]:
-    """Return violations across `banned` rules and category `needs_evidence` rules."""
+    """Return violations across universal banned rules, universal needs_evidence rules, and explicit category pack (no silent skincare default)."""
     rules = load_compliance_rules(rules_path)
     cat_key = resolve_brand_category(rules, category)
-    cat_pack = (rules.get("categories") or {}).get(cat_key) or {}
+    cat_pack = (rules.get("categories") or {}).get(cat_key) or {} if cat_key else {}
+    verified_claims = {c.strip().lower() for c in (rules.get("brand_verified_claims") or []) if c.strip()}
+    needs_evidence_rules = list(rules.get("universal_needs_evidence", [])) + list(cat_pack.get("needs_evidence", []))
     violations: List[Dict[str, str]] = []
 
     for raw in _as_str_list(texts):
@@ -106,18 +111,20 @@ def check_copy_compliance(
                         "snippet": txt[:140],
                     }
                 )
-        for item in cat_pack.get("needs_evidence", []):
+        for item in needs_evidence_rules:
             pat = item.get("pattern", "")
-            if pat and re.search(pat, txt, flags=re.IGNORECASE):
-                violations.append(
-                    {
-                        "tier": "needs_evidence",
-                        "id": item.get("id", "NEEDS_EVIDENCE"),
-                        "reason": item.get("reason", "Claim requires documented evidence"),
-                        "safer_alternative": item.get("safer_alternative", ""),
-                        "snippet": txt[:140],
-                    }
-                )
+            if pat:
+                m = re.search(pat, txt, flags=re.IGNORECASE)
+                if m and m.group(0).strip().lower() not in verified_claims:
+                    violations.append(
+                        {
+                            "tier": "needs_evidence",
+                            "id": item.get("id", "NEEDS_EVIDENCE"),
+                            "reason": item.get("reason", "Claim requires documented evidence"),
+                            "safer_alternative": item.get("safer_alternative", ""),
+                            "snippet": txt[:140],
+                        }
+                    )
         low = txt.lower()
         for phrase in rules.get("banned_phrases", []):
             p_clean = (phrase or "").strip()
@@ -177,11 +184,19 @@ def assert_copy_compliant(
     *,
     category: str = "",
     sku_id: str = "",
+    require_category: bool = False,
     waiver_approval_id: str = "",
     approvals_csv: Path = DEFAULT_APPROVALS_CSV,
 ) -> Dict[str, Any]:
     """Enforce deterministic compliance. Waivers require a human-signed approval ID in ops/approvals.csv."""
-    violations = check_copy_compliance(texts, category=category)
+    rules = load_compliance_rules()
+    resolved_cat = resolve_brand_category(rules, category)
+    if require_category and not resolved_cat:
+        raise ComplianceError(
+            f"Compliance category is required for {context} (no silent 'skincare_haircare' default). "
+            "Set your industry category during onboarding (onboard_brand.py --compliance-category <cat>) or pass --category."
+        )
+    violations = check_copy_compliance(texts, category=resolved_cat)
     if sku_id:
         violations.extend(check_sku_claims(texts, sku_id))
     if not violations:

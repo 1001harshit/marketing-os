@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """WhatsApp Cloud API repurchase reminder planner, queue previewer, mock tester, and sender.
 
 Hardened Round-2 Guarantees:
@@ -280,10 +280,19 @@ def render_payload_preview(payload: Dict[str, Any]) -> str:
     )
 
 
-def check_template_approved(token: str, waba_id: str, template_name: str, graph_base: str) -> None:
-    """Verify the Meta WhatsApp template exists and has status == APPROVED before sending live."""
-    if not waba_id:
-        return
+def check_template_approved(
+    token: str,
+    waba_id: str,
+    template_name: str,
+    graph_base: str,
+    language_code: str = "",
+) -> None:
+    """Verify the Meta WhatsApp template exists and has status == APPROVED before sending live (never skipped)."""
+    if not str(waba_id or "").strip():
+        raise RuntimeError(
+            "WHATSAPP_BUSINESS_ACCOUNT_ID is required in .env to verify Meta WhatsApp template approval status "
+            "before live send (template approval check cannot be skipped)."
+        )
     resp = request_with_retry(
         "GET",
         f"{graph_base}/{waba_id}/message_templates",
@@ -300,6 +309,17 @@ def check_template_approved(token: str, waba_id: str, template_name: str, graph_
     if not approved:
         statuses = [t.get("status") for t in matches]
         raise RuntimeError(f"WhatsApp template '{template_name}' is not APPROVED (status={statuses}).")
+    if language_code:
+        req_lang = language_code.strip().lower()
+        lang_ok = [
+            t for t in approved
+            if not str(t.get("language") or "").strip() or str(t.get("language") or "").strip().lower() == req_lang
+        ]
+        if not lang_ok:
+            avail_langs = [t.get("language") for t in approved]
+            raise RuntimeError(
+                f"WhatsApp template '{template_name}' is APPROVED only for language(s) {avail_langs}, not '{language_code}'."
+            )
 
 
 def plan_due_reminders(
@@ -321,13 +341,25 @@ def plan_due_reminders(
     suppressed = load_suppressed_phones(suppression_csv)
     as_of = parse_date(as_of_str) or datetime.now(timezone.utc).date()
 
-    # Load prior sent/sending/unknown log to prevent duplicate sends within cooldown
+    # Load prior sent/sending/unknown log to prevent duplicate sends (splitting combined comma-joined order_ids!)
+    # AND enforce phone-level min_days_between_reminders cooldown (#2)
     sent_rows = read_csv_rows(live_log_csv, LOG_HEADERS)
-    already_sent_keys: Set[Tuple[str, str]] = {
-        (r.get("phone_e164", ""), r.get("order_id", ""))
-        for r in sent_rows
-        if r.get("status", "").upper() in {"SENT", "SENDING", "UNKNOWN"}
-    }
+    already_sent_keys: Set[Tuple[str, str]] = set()
+    last_contact_by_phone: Dict[str, date] = {}
+    for r in sent_rows:
+        if r.get("status", "").upper() not in {"SENT", "SENDING", "UNKNOWN"}:
+            continue
+        p_e164 = (r.get("phone_e164") or "").strip()
+        if not p_e164:
+            continue
+        for oid in (r.get("order_id") or "").split(","):
+            oid_clean = oid.strip()
+            if oid_clean:
+                already_sent_keys.add((p_e164, oid_clean))
+        ts_raw = (r.get("timestamp_utc") or "").strip()
+        sent_d = parse_date(ts_raw[:10]) if ts_raw else None
+        if sent_d and (p_e164 not in last_contact_by_phone or sent_d > last_contact_by_phone[p_e164]):
+            last_contact_by_phone[p_e164] = sent_d
 
     skipped: List[Dict[str, str]] = []
     grouped_by_phone: Dict[str, List[Dict[str, Any]]] = {}
@@ -384,6 +416,12 @@ def plan_due_reminders(
 
             if (phone_e164, order_id) in already_sent_keys:
                 skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": "already_sent_or_in_flight"})
+                continue
+
+            min_cd_days = int(rule.get("min_days_between_reminders", 14) or 0)
+            last_d = last_contact_by_phone.get(phone_e164)
+            if min_cd_days > 0 and last_d is not None and 0 <= (as_of - last_d).days < min_cd_days:
+                skipped.append({"timestamp_utc": now_utc_str(), "order_id": order_id, "raw_phone": raw_phone, "sku_id": sku_id, "skip_reason": f"phone_cooldown_active ({min_cd_days}d)"})
                 continue
 
             grouped_by_phone.setdefault(phone_e164, []).append(
@@ -552,11 +590,15 @@ def send_single_reminder(
     token = e.get("WHATSAPP_CLOUD_TOKEN", "")
     phone_id = e.get("WHATSAPP_PHONE_NUMBER_ID", "")
     waba_id = e.get("WHATSAPP_BUSINESS_ACCOUNT_ID", "")
-    if not token or not phone_id:
-        raise RuntimeError("WHATSAPP_CLOUD_TOKEN and WHATSAPP_PHONE_NUMBER_ID must be set in .env.")
+    if not token or not phone_id or not waba_id:
+        raise RuntimeError(
+            "WHATSAPP_CLOUD_TOKEN, WHATSAPP_PHONE_NUMBER_ID, and WHATSAPP_BUSINESS_ACCOUNT_ID must all be set in .env "
+            "(WABA ID is required so Meta template approval status is never skipped)."
+        )
 
     graph_base = meta_graph_url(e)
-    check_template_approved(token, waba_id, payload["template"]["name"], graph_base)
+    tmpl_lang = str((payload.get("template", {}).get("language") or {}).get("code") or "")
+    check_template_approved(token, waba_id, payload["template"]["name"], graph_base, language_code=tmpl_lang)
 
     # Mark SENDING and flush to disk BEFORE making the HTTP POST (#3)
     log_entry = {

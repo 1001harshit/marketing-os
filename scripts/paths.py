@@ -50,3 +50,8 @@ ADS_HISTORY_JSONL = ANALYTICS_DIR / "ads_health_history.jsonl"
 
 SHOPIFY_AUDIT_MD = OUTPUTS_DIR / "shopify_store_audit.md"
 SHOPIFY_DROPOFF_MD = OUTPUTS_DIR / "shopify_dropoff_comparison.md"
+SHOPIFY_CRO_SNAPSHOT_PNG = OUTPUTS_DIR / "shopify" / "mobile_cro_snapshot.png"
+OUTPUTS_REGISTRY_CSV = OUTPUTS_DIR / "outputs_registry.csv"
+STRATEGY_SPY_DIR = OUTPUTS_DIR / "strategy" / "spy"
+LOGO_MAIN_PNG = BRAND_DIR / "assets" / "logo" / "logo_main.png"
+HUMAN_DIRECTIVES_MD = BRAND_DIR / "memory" / "human_directives.md"

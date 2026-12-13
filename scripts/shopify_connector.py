@@ -47,12 +47,24 @@ def _api_ver(env: Optional[Dict[str, str]] = None) -> str:
 
 def _currency_cfg(env: Optional[Dict[str, str]] = None) -> Tuple[str, float]:
     e = env if env is not None else load_env()
-    cur = e.get("BRAND_CURRENCY_SYMBOL") or os.getenv("BRAND_CURRENCY_SYMBOL") or "$"
-    raw_thresh = e.get("FREE_SHIPPING_THRESHOLD") or os.getenv("FREE_SHIPPING_THRESHOLD") or "50"
+    tok: Dict[str, Any] = {}
+    if studio_paths.BRAND_TOKENS_JSON.exists():
+        try:
+            tok = json.loads(studio_paths.BRAND_TOKENS_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    market = tok.get("market") or {}
+    cur = (
+        str(market.get("currency_symbol") or tok.get("currency_symbol") or "").strip()
+        or e.get("BRAND_CURRENCY_SYMBOL")
+        or os.getenv("BRAND_CURRENCY_SYMBOL")
+        or ""
+    )
+    raw_thresh = e.get("FREE_SHIPPING_THRESHOLD") or os.getenv("FREE_SHIPPING_THRESHOLD") or str(tok.get("free_shipping_threshold") or "0")
     try:
         thresh = float(raw_thresh)
     except ValueError:
-        thresh = 50.0
+        thresh = 0.0
     return cur, thresh
 
 
@@ -563,8 +575,8 @@ def action_sync_products(domain: str, token: str) -> None:
     prev_store_ue: Dict[str, Any] = {}
     prev_prod_ue: Dict[str, Dict[str, Any]] = {}
     prev_var_cogs: Dict[str, float] = {}
-    if os.path.exists("brand/products.json"):
-        with open("brand/products.json", "r", encoding="utf-8") as f:
+    if studio_paths.PRODUCTS_JSON.exists():
+        with open(studio_paths.PRODUCTS_JSON, "r", encoding="utf-8") as f:
             prev = json.load(f)
         prev_store_ue = prev.get("store_unit_economics") or {}
         for p in prev.get("products", []):
@@ -655,14 +667,14 @@ def action_sync_products(domain: str, token: str) -> None:
         },
         "products": out_products,
     }
-    with open("brand/products.json", "w", encoding="utf-8") as f:
+    with open(studio_paths.PRODUCTS_JSON, "w", encoding="utf-8") as f:
         json.dump(out_payload, f, indent=2, ensure_ascii=False)
 
     new_handles = sorted(h for h in handles_all if h not in prev_handles)
-    print(f"[OK] Synced brand/products.json from {public_domain}: {len(out_products)} products ({len(pricing_bugs)} pricing bugs, {len(duplicates)} duplicates).")
+    print(f"[OK] Synced {studio_paths.PRODUCTS_JSON} from {public_domain}: {len(out_products)} products ({len(pricing_bugs)} pricing bugs, {len(duplicates)} duplicates).")
     print(f"     Newly added SKUs: {new_handles or 'none'}")
 
-    wa_path = "brand/whatsapp_repurchase_rules.json"
+    wa_path = str(studio_paths.WA_RULES_JSON)
     if os.path.exists(wa_path):
         with open(wa_path, "r", encoding="utf-8") as f:
             wa_cfg = json.load(f)
@@ -710,8 +722,8 @@ def action_compare_dropoff(domain: str, token: str, threshold_inr: Optional[floa
     lines.extend(build_dropoff_markdown_table(orders, checkouts, thresh, cur))
     lines.append("")
 
-    os.makedirs("outputs", exist_ok=True)
-    out_path = "outputs/shopify_dropoff_comparison.md"
+    studio_paths.OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = str(studio_paths.SHOPIFY_DROPOFF_MD)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     for line in lines:

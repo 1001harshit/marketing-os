@@ -24,7 +24,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-DEFAULT_APPROVAL_TTL_MINUTES = 30
+DEFAULT_APPROVAL_TTL_MINUTES = 20
 
 
 class HumanApprovalRequiredError(PermissionError):

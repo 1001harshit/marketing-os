@@ -19,10 +19,17 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from urllib3.exceptions import NewConnectionError
+
+try:
+    from urllib3.exceptions import NameResolutionError  # type: ignore
+except ImportError:  # pragma: no cover
+    NameResolutionError = socket.gaierror  # type: ignore
 
 DEFAULT_META_GRAPH_VERSION = "v22.0"
 DEFAULT_SHOPIFY_API_VERSION = "2025-10"
@@ -32,7 +39,36 @@ _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"', flags=re.IGNORECASE)
 
 
 class AmbiguousDeliveryError(RuntimeError):
-    """Raised when a mutating POST/PUT/DELETE times out after transmission so caller marks UNKNOWN."""
+    """Raised when a mutating POST/PUT/DELETE times out or drops after connect so caller reconciles instead of resending."""
+
+
+def is_strictly_pre_connect_error(exc: BaseException) -> bool:
+    """Return True ONLY when a network error is guaranteed to have occurred BEFORE the TCP request reached the server.
+
+    `ConnectTimeout`, `NewConnectionError`, `NameResolutionError`, and `socket.gaierror` happen during DNS/TCP connect.
+    Post-connect errors (`RemoteDisconnected`, `ConnectionResetError`, `ConnectionAbortedError`, `ProtocolError`,
+    or generic `ConnectionError` without a pre-connect cause) may have occurred AFTER the server processed the POST.
+    """
+    if isinstance(exc, requests.ConnectTimeout):
+        return True
+    seen: set[int] = set()
+    stack: List[Any] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (requests.ConnectTimeout, NewConnectionError, NameResolutionError, socket.gaierror)):
+            return True
+        for attr in ("__cause__", "__context__", "reason"):
+            nxt = getattr(cur, attr, None)
+            if nxt is not None:
+                stack.append(nxt)
+        if isinstance(cur, BaseException):
+            for arg in getattr(cur, "args", ()):
+                if isinstance(arg, BaseException):
+                    stack.append(arg)
+    return False
 
 
 def meta_graph_url(env: Optional[Dict[str, str]] = None) -> str:
@@ -91,7 +127,11 @@ def request_with_retry(
                 raise
             delay = base_delay_s * (2 ** (attempt - 1))
         except (requests.ConnectTimeout, requests.ConnectionError) as exc:
-            # Connection failed before request was sent — safe to retry even for POST
+            if not is_safe_method and not is_strictly_pre_connect_error(exc):
+                raise AmbiguousDeliveryError(
+                    f"Mutating {verb} dropped connection after connect (server may have received request — reconcile before retrying): {exc}"
+                ) from exc
+            # Guaranteed pre-connect failure (ConnectTimeout / DNS / NewConnectionError) — safe to retry
             last_exc = exc
             if attempt == max_attempts:
                 raise
@@ -121,8 +161,12 @@ def upload_file_bytes(
     timeout: int = 60,
     max_attempts: int = 2,
     session: Optional[requests.Session] = None,
+    allow_post_retry: bool = False,
 ) -> requests.Response:
-    """Read file bytes into memory so pre-send connection retries never transmit an exhausted 0-byte handle."""
+    """Read file bytes into memory so strictly pre-connect retries never transmit an exhausted 0-byte handle.
+
+    Post-connect `ConnectionError` and `ReadTimeout` raise `AmbiguousDeliveryError` (never double-upload).
+    """
     with open(file_path, "rb") as f:
         payload_bytes = f.read()
     fname = os.path.basename(file_path)
@@ -138,7 +182,15 @@ def upload_file_bytes(
                 files={field_name: (fname, payload_bytes, mime_type)},
                 timeout=timeout,
             )
+        except requests.ReadTimeout as exc:
+            raise AmbiguousDeliveryError(
+                f"File upload timed out after transmission (reconcile before re-uploading): {exc}"
+            ) from exc
         except (requests.ConnectTimeout, requests.ConnectionError) as exc:
+            if not allow_post_retry and not is_strictly_pre_connect_error(exc):
+                raise AmbiguousDeliveryError(
+                    f"File upload dropped connection after connect (reconcile before re-uploading): {exc}"
+                ) from exc
             last_exc = exc
             if attempt == max_attempts:
                 raise

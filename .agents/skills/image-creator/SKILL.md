@@ -34,9 +34,13 @@ Read:
 3. **Write Copy JSON:** Draft `outputs/<YYYY-MM-DD>_<sku>/creative_copy.json` following `engines/examples/creative_copy.example.json` (<= 5 words per callout, compliant with `brand/COMPLIANCE.md` and any brief `avoid` words).
 4. **Render in Docker:**
    - **Code Layout (`render_designs.py`):**
+     - Supports **6 modular layout families** in `engines/image/templates/layouts.json`: `hero_editorial`, `split_comparison`, `ritual_steps`, `stat_callout`, `minimal_product_poster`, `dark_spotlight`.
+     - **User & AI decide freely** whether to keep one consistent layout (`--layout-family stat_callout`) or mix multiple compositions (`--layout-family hero_editorial,stat_callout,dark_spotlight`). An advisory variety hint suggests avoiding layouts used in the last `N` logged posts (`content_log.md`), with **zero forced lockout**.
+     - Pass `--reference-style <image_or_reel_path>` to extract mood, light/dark surface cue, and accent harmony from a user reference image or trending Reel video.
      ```bash
      docker run --rm -v "$PWD:/workspace" -w /workspace brand-studio-devcontainer:latest \
        python engines/image/render_designs.py --sku <handle> --aspect <aspect> --palette <palette_key> \
+       --layout-family <family_or_comma_list> --reference-style <optional_ref_image_or_reel> \
        --copy outputs/<date>_<sku>/creative_copy.json --out outputs/<date>_<sku>
      ```
    - **AI Hybrid (`Way 1` default):** Call `image-generator` for a clean studio background scene (no fake bottles, no text), then composite the real bottle, seal, and typography using `engines/image/hybrid_composite.py`.

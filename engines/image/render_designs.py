@@ -1,7 +1,8 @@
-"""Token-driven, mathematically centered social design renderer with JSON layout families, 21px minimum font floor, and 30-day cooldown rotation."""
+"""Token-driven, modular social design renderer with 6 distinct JSON layout families, advisory variety suggestions (no lockout), reference-image/Reel mood extraction, and 21px font floor."""
 from __future__ import annotations
 
 import argparse
+import colorsys
 import json
 import os
 import sys
@@ -63,24 +64,178 @@ def _transparent(pal: Dict[str, Any]) -> Tuple[int, int, int, int]:
 def load_layout_families() -> Dict[str, Any]:
     if TEMPLATES_JSON.exists():
         return json.loads(TEMPLATES_JSON.read_text(encoding="utf-8"))
-    return {"cooldown_days": 30, "min_font_px": MIN_FONT_PX, "families": []}
+    return {"enforce_lockout": False, "advisory_avoid_repeat_last_n_posts": 5, "min_font_px": MIN_FONT_PX, "families": []}
+
+
+def _extract_recent_layout_ids(content_log_path: Path, last_n_posts: int, known_ids: List[str]) -> List[str]:
+    """Read the last N logged post rows from brand/memory/content_log.md and find layout IDs mentioned."""
+    if last_n_posts <= 0 or not content_log_path.exists():
+        return []
+    raw_lines = [
+        ln.strip()
+        for ln in content_log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    # Keep markdown table data rows (skip header/separator rows) or bullet log entries
+    post_rows = [
+        ln for ln in raw_lines
+        if not ln.startswith("|---")
+        and not ln.startswith("| ---")
+        and not ln.lower().startswith("| date")
+        and not ln.lower().startswith("| post")
+    ]
+    recent_slice = "\n".join(post_rows[-last_n_posts:]).lower()
+    return [fid for fid in known_ids if fid.lower() in recent_slice]
+
+
+def suggest_layout_families(
+    requested_families: Optional[List[str]] = None,
+    avoid_repeat_last_n: Optional[int] = None,
+    content_log_path: Path = CONTENT_LOG_MD,
+) -> Dict[str, Any]:
+    """Advisory variety helper (NEVER locks out user/AI choice).
+
+    Returns fresh layout suggestions not used in the last N logged posts and an
+    advisory notice if a requested layout appeared in the last N posts.
+    """
+    cfg = load_layout_families()
+    families = cfg.get("families") or []
+    known_ids = [f["id"] for f in families if f.get("id")]
+    window_n = int(avoid_repeat_last_n if avoid_repeat_last_n is not None else cfg.get("advisory_avoid_repeat_last_n_posts", 5))
+    recently_used = _extract_recent_layout_ids(content_log_path, window_n, known_ids)
+    fresh = [fid for fid in known_ids if fid not in recently_used]
+    req = [r.strip() for r in (requested_families or []) if r.strip()]
+    overlap = [r for r in req if r in recently_used]
+    advisory = ""
+    if overlap and fresh:
+        advisory = (
+            f"Advisory variety note: {', '.join(overlap)} was used within the last {window_n} post(s). "
+            f"Honoring your selection as requested; for visual variety on upcoming posts consider: {', '.join(fresh[:3])}."
+        )
+    return {
+        "window_posts": window_n,
+        "recently_used": recently_used,
+        "fresh_suggestions": fresh or known_ids,
+        "requested": req,
+        "advisory_note": advisory,
+    }
 
 
 def pick_layout_family(requested_family: str = "", content_log_path: Path = CONTENT_LOG_MD) -> Dict[str, Any]:
-    """Select a JSON layout family respecting 30-day cooldown in brand/memory/content_log.md (#16)."""
+    """Resolve a layout family by ID (honoring explicit choice) or pick a fresh suggestion."""
     cfg = load_layout_families()
     families = cfg.get("families") or []
     if not families:
-        return {"id": "hero_editorial", "renderer": "design_1", "style": "editorial_clean"}
+        return {"id": "hero_editorial", "renderer": "hero_editorial", "style": "editorial_clean"}
     if requested_family:
         hit = next((f for f in families if f.get("id") == requested_family), None)
         if hit:
             return hit
-    log_txt = content_log_path.read_text(encoding="utf-8", errors="ignore").lower() if content_log_path.exists() else ""
-    for fam in families:
-        if fam["id"].lower() not in log_txt:
-            return fam
-    return families[0]
+        valid = ", ".join(f["id"] for f in families)
+        raise ValueError(f"Unknown layout family '{requested_family}'. Available families: {valid}")
+    sug = suggest_layout_families(content_log_path=content_log_path)
+    first_fresh = (sug.get("fresh_suggestions") or [families[0]["id"]])[0]
+    return next((f for f in families if f["id"] == first_fresh), families[0])
+
+
+def _load_reference_frame(ref_path: str) -> Image.Image:
+    """Load an image OR extract a mid-clip keyframe from a trending Reel video (.mp4/.mov/.mkv)."""
+    p = Path(ref_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Reference style file not found: {ref_path}")
+    if p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi"}:
+        try:
+            import cv2  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("Video reference extraction requires OpenCV (cv2) inside Docker.") from exc
+        cap = cv2.VideoCapture(str(p))
+        try:
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if total > 2:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError(f"Could not read frame from reference video: {ref_path}")
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            return Image.fromarray(rgb, mode="RGB")
+        finally:
+            cap.release()
+    return Image.open(p).convert("RGB")
+
+
+def extract_reference_style(ref_path: str) -> Dict[str, Any]:
+    """Extract mood, light/dark surface cue, saturation accent, and suggested layout from a reference image or Reel."""
+    img = _load_reference_frame(ref_path).resize((96, 96), Image.LANCZOS)
+    pixels = list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
+    w_s, h_s = img.size
+
+    # Border pixels approximate background canvas luminance; full frame gives contrast & accent
+    border_lums: List[float] = []
+    all_lums: List[float] = []
+    best_sat = -1.0
+    best_accent = (pixels[0][0], pixels[0][1], pixels[0][2])
+    warm_sum = 0.0
+
+    for idx, (r, g, b) in enumerate(pixels):
+        x, y = idx % w_s, idx // w_s
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        all_lums.append(lum)
+        if x < 10 or x >= w_s - 10 or y < 10 or y >= h_s - 10:
+            border_lums.append(lum)
+        warm_sum += float(r - b)
+        _, sat, val = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        if 0.22 <= val <= 0.95 and sat > best_sat:
+            best_sat = sat
+            best_accent = (r, g, b)
+
+    avg_border_lum = sum(border_lums) / max(len(border_lums), 1)
+    avg_lum = sum(all_lums) / max(len(all_lums), 1)
+    variance = sum((l - avg_lum) ** 2 for l in all_lums) / max(len(all_lums), 1)
+    contrast_std = variance ** 0.5
+    avg_warmth = warm_sum / max(len(pixels), 1)
+
+    if avg_border_lum < 95:
+        mood = "dark_moody"
+        suggested_style = "dark_glow"
+        suggested_family = "dark_spotlight"
+    elif avg_border_lum > 185 and contrast_std < 68:
+        mood = "bright_minimal"
+        suggested_style = "editorial_clean"
+        suggested_family = "minimal_product_poster"
+    elif contrast_std >= 72:
+        mood = "high_contrast_bold"
+        suggested_style = "editorial_clean"
+        suggested_family = "stat_callout"
+    else:
+        mood = "warm_editorial" if avg_warmth >= 8 else "clean_editorial"
+        suggested_style = "editorial_clean"
+        suggested_family = "hero_editorial"
+
+    return {
+        "source": str(ref_path),
+        "mood": mood,
+        "suggested_style": suggested_style,
+        "suggested_layout_family": suggested_family,
+        "avg_border_luminance": round(avg_border_lum, 1),
+        "contrast_std": round(contrast_std, 1),
+        "accent_rgb": best_accent,
+        "accent_saturation": round(max(0.0, best_sat), 3),
+    }
+
+
+def apply_reference_mood_to_palette(
+    pal: Dict[str, Any],
+    ref_style: Dict[str, Any],
+    blend: float = 0.30,
+) -> Dict[str, Any]:
+    """Subtly harmonize a brand palette's accent with a reference image/Reel mood without erasing brand identity."""
+    out = dict(pal)
+    ref_rgb = ref_style.get("accent_rgb")
+    if ref_rgb and ref_style.get("accent_saturation", 0.0) >= 0.28 and isinstance(pal.get("accent"), tuple):
+        cur = pal["accent"]
+        blended = tuple(int(round(cur[i] * (1.0 - blend) + ref_rgb[i] * blend)) for i in range(3))
+        out["accent"] = blended + (cur[3],) if len(cur) == 4 else blended
+    return out
 
 
 def _build_badges(sku_info: Dict, flatlay_bg: Image.Image, accent, size: int = 144) -> List[Image.Image]:
@@ -380,27 +535,321 @@ def render_design_3(
     return d3
 
 
+def render_stat_callout(
+    w: int,
+    h: int,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
+    logo: Image.Image,
+    bottle: Image.Image,
+    studio_bg: Image.Image,
+    badges: List[Image.Image],
+    style: str = "editorial_clean",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
+) -> Image.Image:
+    """Composition 4 (`stat_callout`): Oversized proof stat / review card on left + tall hero product on right."""
+    lt = layout_tokens or {}
+    radius = int(lt.get("corner_radius", 22))
+    border_w = int(lt.get("border_width", 2))
+    tscale = float(lt.get("type_scale", 1.0))
+    safe_top, safe_bot = safe_zone(aspect, w, h)
+
+    bg_col = pal["bg"]
+    card_col = pal["card"]
+    seal_col = pal["seal_bg"]
+    accent = pal["accent"]
+    accent_light = pal["accent_light"]
+    text_col = pal["text"]
+    light_canvas = _is_light_bg(bg_col)
+    title_col = seal_col if light_canvas else text_col
+
+    canvas = Image.new("RGBA", (w, h), bg_col)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=radius, outline=accent, width=border_w)
+
+    # Top-left logo + eyebrow
+    top_y = max(safe_top + 48, _scale_y(96, h))
+    logo_sm = fit_aspect_box(logo, 108, 108)
+    paste_centered_shadow(canvas, logo_sm, int(w * 0.12), top_y, (0, 4), 8, 100)
+    kicker = copy.get("stat_kicker", copy.get("subhead", "VERIFIED CUSTOMER PROOF"))
+    draw.text((int(w * 0.22), top_y - 16), kicker[:38].upper(), font=_sized_font(22, bold=True, type_scale=tscale), fill=accent, anchor="lm")
+    draw.text((int(w * 0.22), top_y + 20), copy.get("headline", "")[:34], font=_sized_font(32, bold=True, serif=True, type_scale=tscale), fill=title_col, anchor="lm")
+
+    # Left column: Big Hero Stat Card + 2 proof bullets
+    left_cx = int(w * 0.34)
+    left_w = int(w * 0.54)
+    stat_cy = int(h * 0.42)
+    stat_h = max(210, int(h * 0.28))
+    draw_centered_card(canvas_draw := draw, left_cx, stat_cy, left_w, stat_h, radius=radius, fill=card_col, outline=accent, width=border_w)
+    stat_big = str(copy.get("stat_value") or copy.get("proof_stat") or "4.8 ★")
+    stat_label = str(copy.get("stat_label") or copy.get("subhead") or "Verified Customer Rating")
+    draw_centered_text(canvas_draw, left_cx, stat_cy - int(stat_h * 0.18), stat_big[:18], _sized_font(min(84, int(stat_h * 0.34)), bold=True, serif=True, type_scale=tscale), accent)
+    draw_centered_text(canvas_draw, left_cx, stat_cy + int(stat_h * 0.22), stat_label[:36], _sized_font(24, bold="semi", type_scale=tscale), text_col)
+
+    callouts = list(copy.get("callouts") or [])
+    for idx, item in enumerate(callouts[:2]):
+        py = int(h * (0.64 + idx * 0.115))
+        draw_centered_card(draw, left_cx, py, left_w, max(76, int(h * 0.088)), radius=16, fill=seal_col, outline=accent, width=border_w)
+        line_txt = f"{item.get('title', '')} — {item.get('benefit', '')}".strip(" —")
+        draw_centered_text(draw, left_cx, py, line_txt[:42], _sized_font(22, bold=True, type_scale=tscale), accent_light)
+
+    # Right column: Tall hero bottle on soft accented plinth
+    right_cx = int(w * 0.79)
+    plinth_h = max(140, int(h * 0.56))
+    draw_centered_card(draw, right_cx, int(h * 0.54), int(w * 0.28), plinth_h, radius=radius, fill=_tint_rgba(accent_light, 55), outline=accent, width=1)
+    hero = fit_aspect_box(bottle, int(w * 0.30), int(h * 0.56))
+    paste_centered_shadow(canvas, hero, right_cx, int(h * 0.52), (0, 18), 22, 145)
+
+    foot_y = min(safe_bot - 42, h - _scale_y(88, h) if h >= 1080 else h - 54)
+    cta_txt = copy.get("cta", "SHOP TODAY")
+    footer_txt = f"{cta_txt}   •   {meta['domain']}" if meta["domain"] else cta_txt
+    draw_centered_card(draw, w // 2, foot_y, int(w * 0.90), max(56, min(80, int(h * 0.072))), radius=radius, fill=seal_col, outline=accent, width=border_w)
+    draw_centered_text(draw, w // 2, foot_y, footer_txt, _sized_font(24, bold=True, type_scale=tscale), accent_light)
+    return canvas
+
+
+def render_minimal_poster(
+    w: int,
+    h: int,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
+    logo: Image.Image,
+    bottle: Image.Image,
+    studio_bg: Image.Image,
+    badges: List[Image.Image],
+    style: str = "editorial_clean",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
+) -> Image.Image:
+    """Composition 5 (`minimal_product_poster`): Editorial type specimen header + generous whitespace + centered plinth hero."""
+    lt = layout_tokens or {}
+    radius = int(lt.get("corner_radius", 18))
+    border_w = int(lt.get("border_width", 1))
+    tscale = float(lt.get("type_scale", 1.0))
+    safe_top, safe_bot = safe_zone(aspect, w, h)
+
+    bg_col = pal["bg"]
+    card_col = pal["card"]
+    seal_col = pal["seal_bg"]
+    accent = pal["accent"]
+    accent_light = pal["accent_light"]
+    text_col = pal["text"]
+    light_canvas = _is_light_bg(bg_col)
+    ink_col = seal_col if light_canvas else text_col
+    sub_col = card_col if light_canvas else accent_light
+
+    canvas = Image.new("RGBA", (w, h), bg_col)
+    draw = ImageDraw.Draw(canvas)
+    margin = int(w * 0.065)
+
+    # Top editorial masthead rule + stacked display typography
+    top_y = max(safe_top + 34, _scale_y(78, h))
+    brand_tag = (meta.get("brand_name") or "SIGNATURE EDITION").upper()
+    draw.text((margin, top_y), brand_tag[:28], font=_sized_font(22, bold=True, type_scale=tscale), fill=accent, anchor="lm")
+    draw.line([(margin, top_y + 28), (w - margin, top_y + 28)], fill=accent, width=max(1, border_w))
+
+    hl = copy.get("headline", "")
+    hl_size = 54 if len(hl) <= 20 else 42
+    draw.text((margin, top_y + 82), hl[:32], font=_sized_font(hl_size, bold=True, serif=True, type_scale=tscale), fill=ink_col, anchor="lm")
+    draw.text((margin, top_y + 136), copy.get("subhead", "")[:52], font=_sized_font(24, bold="semi", type_scale=tscale), fill=sub_col, anchor="lm")
+
+    # Clean architectural plinth frame + centered hero product
+    frame_top = max(top_y + 178, int(h * 0.27))
+    frame_bot = min(safe_bot - 110, int(h * 0.84))
+    frame_cy = (frame_top + frame_bot) // 2
+    frame_h = max(180, frame_bot - frame_top)
+    draw_centered_card(draw, w // 2, frame_cy, w - margin * 2, frame_h, radius=radius, fill=card_col, outline=accent, width=max(1, border_w))
+
+    hero = fit_aspect_box(bottle, int(w * 0.42), int(frame_h * 0.84))
+    paste_centered_shadow(canvas, hero, w // 2, frame_cy, (0, 20), 26, 140)
+
+    # Corner seal logo inside frame bottom-right
+    logo_sm = fit_aspect_box(logo, 96, 96)
+    paste_centered_shadow(canvas, logo_sm, w - margin - 72, frame_bot - 70, (0, 4), 8, 90)
+
+    # Minimal bottom strip: 1 concise benefit left + pill CTA right
+    foot_y = min(safe_bot - 42, h - _scale_y(78, h) if h >= 1080 else h - 48)
+    first_callout = (copy.get("callouts") or [{}])[0]
+    left_note = first_callout.get("title") or meta.get("domain") or ""
+    draw.text((margin, foot_y), left_note[:30], font=_sized_font(23, bold="semi", type_scale=tscale), fill=ink_col, anchor="lm")
+    pill_w = min(310, int(w * 0.34))
+    pill_cx = w - margin - pill_w // 2
+    draw_centered_card(draw, pill_cx, foot_y, pill_w, 60, radius=30, fill=seal_col, outline=accent, width=border_w)
+    draw_centered_text(draw, pill_cx, foot_y, copy.get("cta", "EXPLORE NOW")[:18], _sized_font(22, bold=True, type_scale=tscale), accent_light)
+    return canvas
+
+
+def render_dark_spotlight(
+    w: int,
+    h: int,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
+    logo: Image.Image,
+    bottle: Image.Image,
+    studio_bg: Image.Image,
+    badges: List[Image.Image],
+    style: str = "dark_glow",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
+) -> Image.Image:
+    """Composition 6 (`dark_spotlight`): High-contrast moody studio spotlight + oversized hero + 3-spec horizontal strip."""
+    lt = layout_tokens or {}
+    radius = int(lt.get("corner_radius", 20))
+    border_w = int(lt.get("border_width", 2))
+    tscale = float(lt.get("type_scale", 1.0))
+    safe_top, safe_bot = safe_zone(aspect, w, h)
+
+    cx = w // 2
+    dark_bg = pal["seal_bg"]
+    card_col = pal["card"]
+    accent = pal["accent"]
+    accent_light = pal["accent_light"]
+    text_col = pal["text"]
+
+    canvas = Image.new("RGBA", (w, h), dark_bg)
+    glow = Image.new("RGBA", (w, h), _transparent(pal))
+    gd = ImageDraw.Draw(glow)
+    max_r = int(min(w, h) * 0.46)
+    spot_cy = int(h * 0.46)
+    for r in range(max_r, 30, -10):
+        alpha = int(85 * (1.0 - r / float(max_r)))
+        gd.ellipse([cx - r, spot_cy - r, cx + r, spot_cy + r], fill=_tint_rgba(accent, alpha))
+    canvas = Image.alpha_composite(canvas, glow)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([22, 22, w - 22, h - 22], radius=radius, outline=accent, width=border_w)
+
+    # Centered top logo + display headline
+    top_y = max(safe_top + 40, _scale_y(88, h))
+    logo_sm = fit_aspect_box(logo, 92, 92)
+    paste_centered_shadow(canvas, logo_sm, cx, top_y, (0, 4), 10, 110)
+    draw_centered_text(draw, cx, top_y + 76, copy.get("headline", "")[:34], _sized_font(44, bold=True, serif=True, type_scale=tscale), text_col)
+    draw_centered_text(draw, cx, top_y + 124, copy.get("subhead", "")[:48], _sized_font(23, bold="semi", type_scale=tscale), accent_light)
+
+    # Oversized hero bottle in radial spotlight
+    hero = fit_aspect_box(bottle, int(w * 0.36), int(h * 0.46))
+    paste_centered_shadow(canvas, hero, cx, int(h * 0.49), (0, 22), 28, 175)
+
+    # 3-column horizontal spec strip across lower third
+    callouts = list(copy.get("callouts") or [])
+    strip_y = int(h * 0.775)
+    col_count = max(1, min(3, len(callouts))) if callouts else 3
+    gap = 18
+    total_w = int(w * 0.90)
+    tile_w = (total_w - gap * (col_count - 1)) // col_count
+    tile_h = max(84, min(116, int(h * 0.095)))
+    start_x = (w - total_w) // 2 + tile_w // 2
+    for idx in range(col_count):
+        item = callouts[idx] if idx < len(callouts) else {"title": f"Benefit {idx + 1}", "benefit": "Everyday Care"}
+        tx = start_x + idx * (tile_w + gap)
+        draw_centered_card(draw, tx, strip_y, tile_w, tile_h, radius=14, fill=card_col, outline=accent, width=border_w)
+        draw_centered_text(draw, tx, strip_y - 16, str(item.get("title", ""))[:18], _sized_font(21, bold=True, type_scale=tscale), accent)
+        draw_centered_text(draw, tx, strip_y + 18, str(item.get("benefit", ""))[:22], _sized_font(21, type_scale=tscale), text_col)
+
+    foot_y = min(safe_bot - 42, h - _scale_y(86, h) if h >= 1080 else h - 50)
+    cta_txt = copy.get("cta", "SHOP TODAY")
+    footer_txt = f"{cta_txt}   •   {meta['domain']}" if meta["domain"] else cta_txt
+    draw_centered_card(draw, cx, foot_y, int(w * 0.72), 68, radius=34, fill=accent, outline=accent_light, width=border_w)
+    draw_centered_text(draw, cx, foot_y, footer_txt[:34], _sized_font(23, bold=True, type_scale=tscale), dark_bg)
+    return canvas
+
+
+def render_layout_family(
+    family_id: str,
+    *,
+    w: int,
+    h: int,
+    pal: Dict[str, Any],
+    meta: Dict[str, Any],
+    copy: Dict[str, Any],
+    logo: Image.Image,
+    bottle: Image.Image,
+    studio_bg: Image.Image,
+    flatlay_bg: Image.Image,
+    badges: List[Image.Image],
+    style: str = "editorial_clean",
+    aspect: str = "4:5",
+    layout_tokens: Optional[Dict[str, Any]] = None,
+) -> Image.Image:
+    """Modular dispatcher mapping each of the 6 JSON layout families to its own distinct composition."""
+    key = family_id.strip().lower()
+    if key in ("hero_editorial", "design_1", "1"):
+        return render_design_1(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=aspect, layout_tokens=layout_tokens)
+    if key in ("split_comparison", "design_2", "2"):
+        return render_design_2(w, h, pal, meta, copy, logo, bottle, flatlay_bg, style=style, aspect=aspect, layout_tokens=layout_tokens)
+    if key in ("ritual_steps", "design_3", "3"):
+        return render_design_3(w, h, pal, meta, copy, logo, studio_bg, style=style, aspect=aspect, layout_tokens=layout_tokens)
+    if key == "stat_callout":
+        return render_stat_callout(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=aspect, layout_tokens=layout_tokens)
+    if key == "minimal_product_poster":
+        return render_minimal_poster(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=aspect, layout_tokens=layout_tokens)
+    if key == "dark_spotlight":
+        return render_dark_spotlight(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=aspect, layout_tokens=layout_tokens)
+    raise ValueError(
+        f"Unsupported layout family '{family_id}'. Valid families: "
+        "hero_editorial, split_comparison, ritual_steps, stat_callout, minimal_product_poster, dark_spotlight."
+    )
+
+
+LAYOUT_RENDERERS = {
+    "hero_editorial": render_design_1,
+    "split_comparison": render_design_2,
+    "ritual_steps": render_design_3,
+    "stat_callout": render_stat_callout,
+    "minimal_product_poster": render_minimal_poster,
+    "dark_spotlight": render_dark_spotlight,
+}
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Render 1-3 token-driven social designs for any SKU.")
+    parser = argparse.ArgumentParser(description="Render modular token-driven social designs (6 distinct layout families) for any SKU.")
     parser.add_argument("--sku", required=True, help="SKU handle from brand/products.json")
     parser.add_argument("--aspect", default="4:5", choices=list(IMAGE_ASPECTS.keys()), help="Target aspect ratio")
     parser.add_argument("--palette", default="", help="Palette key from brand_tokens.json (defaults to first)")
     parser.add_argument("--style", default="", choices=["", "editorial_clean", "dark_glow"])
-    parser.add_argument("--layout-family", default="", help="JSON layout family ID from engines/image/templates/layouts.json (auto-rotates with 30-day cooldown if empty)")
-    parser.add_argument("--reference-style", default="", help="Optional reference creative image path to match layout mood")
+    parser.add_argument(
+        "--layout-family",
+        default="",
+        help="One or comma-separated layout families from layouts.json (e.g. 'stat_callout' or 'hero_editorial,minimal_product_poster,dark_spotlight'). User/AI chooses freely; zero forced lockout.",
+    )
+    parser.add_argument(
+        "--reference-style",
+        default="",
+        help="Optional reference image (.png/.jpg/.webp) or trending Reel (.mp4/.mov) to extract mood, style, and accent harmony.",
+    )
     parser.add_argument("--copy", required=True, help="Path to creative_copy.json")
-    parser.add_argument("--designs", default="1,2,3", help="Comma-separated design numbers to render (1,2,3)")
+    parser.add_argument("--designs", default="1,2,3", help="Legacy comma-separated design numbers (1,2,3) when --layout-family is omitted")
     parser.add_argument("--out", required=True, help="Output directory")
     args = parser.parse_args()
 
     tokens = load_tokens()
-    fam = pick_layout_family(args.layout_family)
-    style = args.style or str(fam.get("style") or tokens.get("design_style") or "editorial_clean")
     layout_tokens = tokens.get("layout_tokens") or {}
     pal = load_palette(args.palette or None, tokens)
     meta = load_brand_meta(tokens)
     sku_info = load_sku(args.sku)
     copy = load_copy(args.copy)
+
+    ref_style: Optional[Dict[str, Any]] = None
+    if args.reference_style:
+        ref_style = extract_reference_style(args.reference_style)
+        pal = apply_reference_mood_to_palette(pal, ref_style)
+        print(
+            f"[REFERENCE STYLE] mood={ref_style['mood']} | style={ref_style['suggested_style']} | "
+            f"suggested_family={ref_style['suggested_layout_family']} | lum={ref_style['avg_border_luminance']}"
+        )
+
+    requested_families = [x.strip() for x in (args.layout_family or "").split(",") if x.strip()]
+    if not requested_families and ref_style:
+        requested_families = [ref_style["suggested_layout_family"]]
+
+    variety_info = suggest_layout_families(requested_families=requested_families)
+    if variety_info.get("advisory_note"):
+        print(f"[VARIETY] {variety_info['advisory_note']}")
+    elif not requested_families:
+        print(f"[VARIETY] Fresh layout suggestions (avoiding last {variety_info['window_posts']} posts): {', '.join(variety_info['fresh_suggestions'][:3])}")
 
     logo_path = meta.get("logo_main", "")
     if not logo_path or not os.path.exists(logo_path):
@@ -418,20 +867,45 @@ def main() -> None:
     w, h = IMAGE_ASPECTS[args.aspect]
     suf = aspect_suffix(args.aspect, "4:5")
     os.makedirs(args.out, exist_ok=True)
-    wanted = {x.strip() for x in args.designs.split(",") if x.strip()}
 
-    if "1" in wanted:
-        out1 = os.path.join(args.out, f"design_1_standard{suf}.png")
-        render_design_1(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out1, "PNG")
-        print("Saved:", out1)
-    if "2" in wanted:
-        out2 = os.path.join(args.out, f"design_2_trend_mistake_hook{suf}.png")
-        render_design_2(w, h, pal, meta, copy, logo, bottle, flatlay_bg, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out2, "PNG")
-        print("Saved:", out2)
-    if "3" in wanted:
-        out3 = os.path.join(args.out, f"design_3_trend_ritual_hook{suf}.png")
-        render_design_3(w, h, pal, meta, copy, logo, studio_bg, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out3, "PNG")
-        print("Saved:", out3)
+    if requested_families:
+        for fam_id in requested_families:
+            fam_cfg = pick_layout_family(fam_id)
+            eff_style = args.style or (ref_style["suggested_style"] if ref_style else "") or str(fam_cfg.get("style") or tokens.get("design_style") or "editorial_clean")
+            img_out = render_layout_family(
+                fam_cfg["renderer"],
+                w=w,
+                h=h,
+                pal=pal,
+                meta=meta,
+                copy=copy,
+                logo=logo,
+                bottle=bottle,
+                studio_bg=studio_bg,
+                flatlay_bg=flatlay_bg,
+                badges=badges,
+                style=eff_style,
+                aspect=args.aspect,
+                layout_tokens=layout_tokens,
+            )
+            out_path = os.path.join(args.out, f"design_{fam_cfg['id']}{suf}.png")
+            img_out.convert("RGB").save(out_path, "PNG")
+            print("Saved:", out_path)
+    else:
+        style = args.style or str(tokens.get("design_style") or "editorial_clean")
+        wanted = {x.strip() for x in args.designs.split(",") if x.strip()}
+        if "1" in wanted:
+            out1 = os.path.join(args.out, f"design_1_standard{suf}.png")
+            render_design_1(w, h, pal, meta, copy, logo, bottle, studio_bg, badges, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out1, "PNG")
+            print("Saved:", out1)
+        if "2" in wanted:
+            out2 = os.path.join(args.out, f"design_2_trend_mistake_hook{suf}.png")
+            render_design_2(w, h, pal, meta, copy, logo, bottle, flatlay_bg, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out2, "PNG")
+            print("Saved:", out2)
+        if "3" in wanted:
+            out3 = os.path.join(args.out, f"design_3_trend_ritual_hook{suf}.png")
+            render_design_3(w, h, pal, meta, copy, logo, studio_bg, style=style, aspect=args.aspect, layout_tokens=layout_tokens).convert("RGB").save(out3, "PNG")
+            print("Saved:", out3)
 
 
 if __name__ == "__main__":

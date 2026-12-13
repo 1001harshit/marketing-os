@@ -155,28 +155,65 @@ def collect_flags(rules: Dict[str, Any], root: Path = ROOT) -> List[Dict[str, st
     pm_cfg = th.get("paid_media", {})
     max_reg_budget = float(pm_cfg.get("max_registered_daily_budget", 0) or 0)
     reg_csv = root / "outputs" / "meta_campaigns_registry.csv"
-    if reg_csv.exists() and max_reg_budget > 0:
-        created_budget_sum = 0.0
-        for row in ops.read_csv(reg_csv):
-            cid = (row.get("meta_campaign_id") or "").strip()
-            if cid and cid not in {"STAGED_ONLY", "PENDING_TOKEN", "READY"}:
-                raw_b = row.get("daily_budget") or row.get("daily_budget_inr") or "0"
-                try:
-                    created_budget_sum += float(raw_b)
-                except ValueError:
-                    pass
-        if created_budget_sum > max_reg_budget:
+    if reg_csv.exists():
+        reg_rows = ops.read_csv(reg_csv)
+        orphan_rows = [
+            r for r in reg_rows
+            if (r.get("status") or "").strip() in {"FAILED_ORPHANED_NEEDS_CLEANUP", "UNKNOWN_NEEDS_RECONCILIATION"}
+        ]
+        if orphan_rows:
             findings.append(
                 {
                     "category": "paid_media",
                     "severity": "high",
-                    "title": f"Registered Meta daily budget ({created_budget_sum:.0f}) exceeds cap ({max_reg_budget:.0f})",
-                    "detail": f"Created campaigns in outputs/meta_campaigns_registry.csv total {created_budget_sum:.2f}/day.",
+                    "title": f"{len(orphan_rows)} Meta campaign/product-set run(s) need orphan cleanup or reconciliation",
+                    "detail": orphan_rows[0].get("error") or f"run_id={orphan_rows[0].get('run_id', '?')} status={orphan_rows[0].get('status', '?')}",
                     "owning_pod": "execution-pod",
                     "owner_hat": "CEO",
-                    "proposed_fix": "Audit active/paused campaign budgets in Meta Ads Manager or update max_registered_daily_budget in ops/red_flag_rules.json.",
+                    "proposed_fix": "Inspect outputs/meta_campaigns_registry.csv and delete/reconcile listed meta_campaign_id / meta_product_set_id in Meta Ads Manager.",
                 }
             )
+        if max_reg_budget > 0:
+            cap_cur = str(pm_cfg.get("currency_code") or "").strip().upper()
+            budgets_by_currency: Dict[str, float] = {}
+            for row in reg_rows:
+                cid = (row.get("meta_campaign_id") or "").strip()
+                st = (row.get("status") or "").strip()
+                if cid and cid not in {"STAGED_ONLY", "PENDING_TOKEN", "READY"} and st not in {"FAILED_ROLLED_BACK", "FAILED"}:
+                    raw_b = row.get("daily_budget") or row.get("daily_budget_inr") or "0"
+                    r_cur = str(row.get("currency") or cap_cur or "UNSPECIFIED").strip().upper()
+                    try:
+                        budgets_by_currency[r_cur] = budgets_by_currency.get(r_cur, 0.0) + float(raw_b)
+                    except ValueError:
+                        pass
+            if len([k for k in budgets_by_currency if k != "UNSPECIFIED"]) > 1:
+                findings.append(
+                    {
+                        "category": "paid_media",
+                        "severity": "high",
+                        "title": "Mixed currencies detected in outputs/meta_campaigns_registry.csv",
+                        "detail": f"Registered daily budgets span multiple currencies: {budgets_by_currency}. Never sum different currencies together.",
+                        "owning_pod": "execution-pod",
+                        "owner_hat": "CEO",
+                        "proposed_fix": "Verify ad account currency alignment before comparing total daily spend against your cap.",
+                    }
+                )
+            for cur_k, created_budget_sum in budgets_by_currency.items():
+                if cap_cur and cur_k != "UNSPECIFIED" and cur_k != cap_cur:
+                    continue
+                if created_budget_sum > max_reg_budget:
+                    cur_lbl = f" {cur_k}" if cur_k != "UNSPECIFIED" else ""
+                    findings.append(
+                        {
+                            "category": "paid_media",
+                            "severity": "high",
+                            "title": f"Registered Meta daily budget ({created_budget_sum:.0f}{cur_lbl}) exceeds cap ({max_reg_budget:.0f}{cur_lbl})",
+                            "detail": f"Created campaigns in outputs/meta_campaigns_registry.csv total {created_budget_sum:.2f}{cur_lbl}/day.",
+                            "owning_pod": "execution-pod",
+                            "owner_hat": "CEO",
+                            "proposed_fix": "Audit active/paused campaign budgets in Meta Ads Manager or update max_registered_daily_budget in ops/red_flag_rules.json.",
+                        }
+                    )
 
     ads_health_path = root / "outputs" / "analytics" / "latest_ads_health.json"
     if ads_health_path.exists():

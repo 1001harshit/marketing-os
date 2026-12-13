@@ -15,9 +15,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install test dependencies
-        run: pip install --no-cache-dir Pillow==11.1.0 requests==2.32.3 numpy==2.2.3 pytest==8.3.5
+        run: pip install --no-cache-dir Pillow==11.1.0 requests==2.32.3 numpy==2.2.3 scipy==1.15.2 opencv-python-headless==4.11.0.86 pytest==8.3.5
       - name: Compile check
-        run: python -m py_compile scripts/*.py scripts/tests/*.py engines/common/*.py engines/assets/*.py engines/image/*.py
+        run: python -m py_compile scripts/*.py scripts/tests/*.py engines/common/*.py engines/assets/*.py engines/image/*.py engines/video/effects/scripts/fx.py
       - name: Run pytest (money, safety, sanitization)
         run: pytest -v scripts/tests/
       - name: Run Studio Ops & HQ verification

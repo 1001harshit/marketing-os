@@ -6,9 +6,10 @@ Safety Enforcement:
 1. Local campaign creation (`meta_create_campaign`) ALWAYS creates in `PAUSED` mode.
 2. Local organic staging (`meta_stage_organic_post`) ONLY permits `stage` and
    `push-fb-draft` — AI agents CANNOT call `approve` or `publish-approved` over MCP.
-3. Remote passthrough to `https://mcp.facebook.com/ads` blocks write/spend/activate
-   tool mutations by default unless `ALLOW_REMOTE_MCP_WRITES=true` is explicitly set
-   by the human in local `.env`.
+3. Remote passthrough to `https://mcp.facebook.com/ads` enforces a strict
+   read-only allowlist (`REMOTE_READONLY_ALLOWLIST_RE`). Any non-read-only
+   remote write requires explicit per-call human approval (`_human_item_id` +
+   `_human_approval_hash`) — never a blanket `.env` bypass switch.
 """
 from __future__ import annotations
 
@@ -97,7 +98,8 @@ LOCAL_TOOLS = [
                 "ad_format": {"type": "string", "enum": ["static", "video", "carousel", "catalog"]},
                 "sku_id": {"type": "string"},
                 "product_name": {"type": "string"},
-                "daily_budget": {"type": "integer"},
+                "daily_budget": {"type": "number", "description": "Daily budget in major currency units decided by CEO/Strategist"},
+                "currency": {"type": "string", "description": "Explicit ISO-4217 currency code (e.g. INR, USD, GBP, JPY, KWD)"},
                 "countries": {"type": "string", "description": "Comma-separated ISO country codes (e.g. IN, US, GB)"},
                 "landing_url": {"type": "string"},
                 "media_path": {"type": "string"},
@@ -163,7 +165,7 @@ LOCAL_TOOLS = [
     },
     {
         "name": "meta_call_official_ads_mcp",
-        "description": "Read-only bridge to Meta's Official Hosted Ads MCP Server (https://mcp.facebook.com/ads). Remote write/activate tools are blocked unless ALLOW_REMOTE_MCP_WRITES=true is set in .env.",
+        "description": "Read-only bridge to Meta's Official Hosted Ads MCP Server (https://mcp.facebook.com/ads). Remote write/activate tools are blocked by a strict read-only allowlist unless per-call human approval (_human_item_id + _human_approval_hash) is supplied.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -213,16 +215,15 @@ def get_combined_tools() -> list[Dict[str, Any]]:
     tools = list(LOCAL_TOOLS)
     env = load_env()
     token = env.get("META_ACCESS_TOKEN", "")
-    allow_writes = (env.get("ALLOW_REMOTE_MCP_WRITES") or "false").lower() == "true"
     if token and not token.startswith("YOUR_"):
         remote = call_remote_meta_mcp("tools/list", {})
         remote_tools = (remote.get("result") or {}).get("tools") or []
         existing_names = {t["name"] for t in tools}
         for rt in remote_tools:
-            rname = rt.get("name") or ""
+            rname = str(rt.get("name") or "").strip()
             if not rname or rname in existing_names:
                 continue
-            if not allow_writes and REMOTE_MUTATION_RE.search(rname):
+            if not REMOTE_READONLY_ALLOWLIST_RE.match(rname):
                 continue
             tools.append(rt)
     return tools
@@ -245,6 +246,7 @@ def handle_call_tool(params: Dict[str, Any]) -> Dict[str, Any]:
             ("sku_id", "--sku-id"),
             ("product_name", "--product-name"),
             ("daily_budget", "--daily-budget"),
+            ("currency", "--currency"),
             ("countries", "--countries"),
             ("landing_url", "--landing-url"),
             ("media_path", "--media-path"),

@@ -36,6 +36,7 @@ import meta_ads_campaign_builder  # noqa: E402
 import meta_analytics  # noqa: E402
 import meta_mcp_server  # noqa: E402
 import meta_organic_scheduler  # noqa: E402
+import onboard_brand  # noqa: E402
 import red_flag_watch  # noqa: E402
 import whatsapp_repurchase  # noqa: E402
 from engines.assets.make_cutout import remove_light_bg  # noqa: E402
@@ -152,24 +153,56 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             self.assertIn("Gentle Wash", planned[0]["product_name"])
             self.assertEqual(len(skipped), 3)
 
-            # Save queue & simulate crash (ReadTimeout -> AmbiguousDeliveryError -> UNKNOWN) then rerun: must call POST only ONCE!
+            # Save queue & verify template check is NEVER skipped when WABA ID is missing or template unapproved
             whatsapp_repurchase.write_csv_rows(queue_csv, whatsapp_repurchase.QUEUE_HEADERS, planned)
             rem_id = planned[0]["reminder_id"]
             c_hash = planned[0]["content_hash"]
-            fake_env = {"WHATSAPP_CLOUD_TOKEN": "tok", "WHATSAPP_PHONE_NUMBER_ID": "12345"}
+            with self.assertRaises(RuntimeError):
+                whatsapp_repurchase.send_single_reminder(
+                    rem_id,
+                    content_hash=c_hash,
+                    queue_csv=queue_csv,
+                    live_log_csv=live_log,
+                    suppression_csv=str(sup_p),
+                    env={"WHATSAPP_CLOUD_TOKEN": "tok", "WHATSAPP_PHONE_NUMBER_ID": "12345"},
+                )
 
-            with mock.patch.object(whatsapp_repurchase, "request_with_retry", side_effect=http_client.AmbiguousDeliveryError("timeout")) as m_post:
+            fake_env = {
+                "WHATSAPP_CLOUD_TOKEN": "tok",
+                "WHATSAPP_PHONE_NUMBER_ID": "12345",
+                "WHATSAPP_BUSINESS_ACCOUNT_ID": "waba_999",
+            }
+            # Unapproved template status must hard-block before sending
+            r_pending = mock.MagicMock(status_code=200)
+            r_pending.json.return_value = {"data": [{"name": "repurchase_reminder_v1", "status": "PENDING", "language": "en"}]}
+            with mock.patch.object(whatsapp_repurchase, "request_with_retry", return_value=r_pending):
+                with self.assertRaises(RuntimeError):
+                    whatsapp_repurchase.send_single_reminder(
+                        rem_id, content_hash=c_hash, queue_csv=queue_csv, live_log_csv=live_log, suppression_csv=str(sup_p), env=fake_env
+                    )
+
+            # Simulate approved template + crash on POST (ReadTimeout -> AmbiguousDeliveryError -> UNKNOWN) then rerun: POST called only ONCE!
+            post_calls = []
+            def _fake_wa_req(method, url, **kw):
+                if method == "GET" and "message_templates" in url:
+                    r_ok = mock.MagicMock(status_code=200)
+                    r_ok.json.return_value = {"data": [{"name": "repurchase_reminder_v1", "status": "APPROVED", "language": "en"}]}
+                    return r_ok
+                post_calls.append(url)
+                raise http_client.AmbiguousDeliveryError("timeout")
+
+            with mock.patch.object(whatsapp_repurchase, "request_with_retry", side_effect=_fake_wa_req):
                 with self.assertRaises(http_client.AmbiguousDeliveryError):
                     whatsapp_repurchase.send_single_reminder(
                         rem_id, content_hash=c_hash, queue_csv=queue_csv, live_log_csv=live_log, suppression_csv=str(sup_p), env=fake_env
                     )
-                self.assertEqual(m_post.call_count, 1)
+                self.assertEqual(len(post_calls), 1)
                 # Rerun after crash: log has UNKNOWN, so POST must NOT be called a second time!
                 res2 = whatsapp_repurchase.send_single_reminder(
                     rem_id, content_hash=c_hash, queue_csv=queue_csv, live_log_csv=live_log, suppression_csv=str(sup_p), env=fake_env
                 )
                 self.assertEqual(res2["status"], "SKIPPED_ALREADY_UNKNOWN")
-                self.assertEqual(m_post.call_count, 1)
+                self.assertEqual(len(post_calls), 1)
 
     # --- #4 Meta MCP Strict Allowlist (Blocks camelCase createAdSet & No .env Bypass) ---
     def test_04_meta_mcp_allowlist_blocks_camelcase_and_env_bypass(self) -> None:
@@ -185,6 +218,155 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
         self.assertIsNone(
             meta_mcp_server.is_remote_mutation_blocked("tools/call", {"name": "getAccountInsights", "arguments": {}}, {})
         )
+
+    # --- #4b Explicit Currency, CEO/Strategist Cap from ops/goals.md, Meta Account Currency Check ---
+    def test_04b_currency_cap_from_goals_and_account_mismatch(self) -> None:
+        # Zero silent currency default
+        with self.assertRaises(ValueError):
+            meta_ads_campaign_builder.resolve_spend_currency("", {}, {})
+        self.assertEqual(
+            meta_ads_campaign_builder.resolve_spend_currency("", {"market": {"currency_code": "inr"}}, {}),
+            "INR",
+        )
+        # Default red_flag_rules.json has no unitless 500 cap
+        with tempfile.TemporaryDirectory() as tmp:
+            goals_empty = Path(tmp) / "goals.md"
+            goals_empty.write_text("- **Daily Budget Cap:** _Unset — e.g. 1500 INR_\n", encoding="utf-8")
+            cap_none, _ = meta_ads_campaign_builder.resolve_budget_cap({}, "INR", goals_path=goals_empty)
+            self.assertIsNone(cap_none)
+
+            # Explicit CEO/Strategist cap in ops/goals.md is enforced with its currency
+            goals_set = Path(tmp) / "goals_set.md"
+            goals_set.write_text("- **Daily Budget Cap:** 1500 INR\n", encoding="utf-8")
+            cap_val, src = meta_ads_campaign_builder.resolve_budget_cap({}, "INR", goals_path=goals_set)
+            self.assertEqual(cap_val, 1500.0)
+            self.assertIn("ops/goals.md", src)
+            # Currency mismatch between goals.md (INR) and campaign (USD) raises ValueError
+            with self.assertRaises(ValueError):
+                meta_ads_campaign_builder.resolve_budget_cap({}, "USD", goals_path=goals_set)
+
+        # Live Meta Ad Account currency mismatch hard-blocks before creating anything
+        fake_resp = mock.MagicMock()
+        fake_resp.json.return_value = {"id": "act_99", "currency": "USD"}
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", return_value=fake_resp):
+            with self.assertRaises(ValueError):
+                meta_ads_campaign_builder.verify_meta_account_currency("act_99", "tok", "INR", "https://graph.facebook.com/v22.0")
+
+        # Interest search rejects zero-audience and non-exact-match hits[0]
+        empty_aud = mock.MagicMock()
+        empty_aud.json.return_value = {"data": [{"id": "111", "name": "Yoga", "audience_size_upper_bound": 0}]}
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", return_value=empty_aud):
+            with self.assertRaises(ValueError):
+                meta_ads_campaign_builder.resolve_interests_via_meta(["Yoga"], "tok", "https://graph.facebook.com/v22.0")
+        fuzzy_only = mock.MagicMock()
+        fuzzy_only.json.return_value = {"data": [{"id": "222", "name": "Unrelated Topic", "audience_size_upper_bound": 50000}]}
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", return_value=fuzzy_only):
+            with self.assertRaises(ValueError):
+                meta_ads_campaign_builder.resolve_interests_via_meta(["Yoga"], "tok", "https://graph.facebook.com/v22.0")
+        exact_active = mock.MagicMock()
+        exact_active.json.return_value = {"data": [{"id": "333", "name": "Yoga", "audience_size_upper_bound": 500000}]}
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", return_value=exact_active):
+            self.assertEqual(
+                meta_ads_campaign_builder.resolve_interests_via_meta(["Yoga"], "tok", "https://graph.facebook.com/v22.0"),
+                ["333"],
+            )
+
+    # --- #4c Full Paused Flow for VIDEO, CAROUSEL, CATALOG + Preview Links ---
+    def test_04c_full_paused_flow_video_carousel_catalog_and_previews(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            img1 = tp / "card1.png"
+            img2 = tp / "card2.png"
+            vid1 = tp / "reel.mp4"
+            img1.write_bytes(b"PNG1")
+            img2.write_bytes(b"PNG2")
+            vid1.write_bytes(b"MP4DATA")
+
+            def _fake_upload(url, fpath, **kw):
+                m = mock.MagicMock()
+                if url.endswith("/adimages"):
+                    m.json.return_value = {"images": {Path(fpath).name: {"hash": f"HASH_{Path(fpath).stem}"}}}
+                else:
+                    m.json.return_value = {"id": "VID_777"}
+                return m
+
+            def _fake_req(method, url, **kw):
+                m = mock.MagicMock()
+                if method == "GET" and url.endswith("/VID_777"):
+                    m.json.return_value = {"status": {"video_status": "ready"}}
+                elif method == "POST" and url.endswith("/adcreatives"):
+                    # Ensure carousel local-only keys were stripped before Meta API call
+                    spec_str = (kw.get("data") or {}).get("object_story_spec", "")
+                    assert "local_media_path" not in spec_str
+                    m.json.return_value = {"id": "CR_101"}
+                elif method == "POST" and url.endswith("/ads"):
+                    assert (kw.get("data") or {}).get("status") == "PAUSED"
+                    m.json.return_value = {"id": "AD_202"}
+                elif method == "GET" and url.endswith("/AD_202/previews"):
+                    m.json.return_value = {"data": [{"body": "<iframe src='https://www.facebook.com/ads/preview'></iframe>"}]}
+                elif method == "GET" and url.endswith("/AD_202"):
+                    m.json.return_value = {"preview_shareable_link": "https://fb.me/preview123"}
+                else:
+                    m.json.return_value = {}
+                return m
+
+            with mock.patch.object(meta_ads_campaign_builder, "upload_file_bytes", side_effect=_fake_upload), mock.patch.object(
+                meta_ads_campaign_builder, "request_with_retry", side_effect=_fake_req
+            ):
+                # 1. VIDEO
+                res_v = meta_ads_campaign_builder.create_paused_creative_and_ad(
+                    "act_55", "ADSET_1",
+                    {
+                        "name": "VidAd",
+                        "format": "VIDEO",
+                        "local_media_path": str(vid1),
+                        "object_story_spec": {"page_id": "PG1", "video_data": {"video_id": "<UPLOADED_VIDEO_ID>"}},
+                    },
+                    "tok", "https://graph.facebook.com/v22.0",
+                )
+                self.assertEqual(res_v["ad_id"], "AD_202")
+
+                # 2. CAROUSEL
+                res_c = meta_ads_campaign_builder.create_paused_creative_and_ad(
+                    "act_55", "ADSET_1",
+                    {
+                        "name": "CarAd",
+                        "format": "CAROUSEL",
+                        "object_story_spec": {
+                            "page_id": "PG1",
+                            "link_data": {
+                                "child_attachments": [
+                                    {"local_media_path": str(img1), "media_type": "IMAGE", "image_hash": "<UPLOADED_IMAGE_HASH>"},
+                                    {"local_media_path": str(img2), "media_type": "IMAGE", "image_hash": "<UPLOADED_IMAGE_HASH>"},
+                                ]
+                            },
+                        },
+                    },
+                    "tok", "https://graph.facebook.com/v22.0",
+                )
+                self.assertEqual(res_c["creative_id"], "CR_101")
+
+                # 3. CATALOG
+                res_cat = meta_ads_campaign_builder.create_paused_creative_and_ad(
+                    "act_55", "ADSET_1",
+                    {
+                        "name": "CatAd",
+                        "format": "CATALOG",
+                        "product_set_id": "PSET_99",
+                        "object_story_spec": {"page_id": "PG1", "template_data": {"link": "https://shop.realstore.co"}},
+                    },
+                    "tok", "https://graph.facebook.com/v22.0",
+                )
+                self.assertEqual(res_cat["ad_id"], "AD_202")
+
+                # 4. Preview links & Ads Manager deep link (isolated in temp outputs dir)
+                with mock.patch.object(meta_ads_campaign_builder.studio_paths, "OUTPUTS_DIR", tp / "outputs"):
+                    pv = meta_ads_campaign_builder.fetch_ad_preview_and_links(
+                        "act_55", "CAMP_77", ["AD_202"], "tok", "https://graph.facebook.com/v22.0", run_id="RUN1"
+                    )
+                    self.assertIn("selected_campaign_ids=CAMP_77", pv["ads_manager_url"])
+                    self.assertEqual(pv["shareable_links"], ["https://fb.me/preview123"])
+                    self.assertTrue(Path(pv["preview_html_path"]).exists())
 
     # --- #5 Scheduler: IANA Asia/Kolkata, Native FB Schedule + IG Queue, Preserves FB ID on IG Error ---
     def test_05_scheduler_iana_tz_and_per_platform_persistence(self) -> None:
@@ -232,12 +414,48 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             self.assertEqual(out["status"], "IG_QUEUED_FOR_SCHEDULED_TIME")
             ig_mock.assert_not_called()
 
+            # 1-10 min ahead FB window: gracefully marks QUEUED_SHORT_WINDOW instead of crashing
+            short_str = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M UTC")
+            row_short = dict(row, post_id="POST-SHORT-1", scheduled_time=short_str, fb_post_id="", ig_post_id="", approval_status="PENDING_APPROVAL")
+            row_short["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_short)
+            meta_organic_scheduler.write_queue([row_short], qcsv)
+            out_short = meta_organic_scheduler.execute_publish_approved(
+                "POST-SHORT-1",
+                content_hash=row_short["content_hash"],
+                queue_csv=qcsv,
+                env={"META_ACCESS_TOKEN": "tok", "BRAND_TIMEZONE": "UTC"},
+            )
+            self.assertEqual(out_short["status"], "QUEUED_SHORT_WINDOW")
+
+            # Due IG post runner: publishes queued IG post once scheduled time has arrived (without re-posting FB)
+            due_str = (datetime.now(timezone.utc) - timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M UTC")
+            row_due = dict(row, post_id="POST-DUE-IG", scheduled_time=due_str, fb_post_id="FB:998877", ig_post_id="", approval_status="IG_QUEUED_FOR_SCHEDULED_TIME")
+            row_due["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_due)
+            meta_organic_scheduler.write_queue([row_due], qcsv)
+            out_due = meta_organic_scheduler.execute_publish_due_ig(
+                "POST-DUE-IG",
+                content_hash=row_due["content_hash"],
+                queue_csv=qcsv,
+                env={"META_ACCESS_TOKEN": "tok", "BRAND_TIMEZONE": "UTC"},
+                ig_publisher=lambda *a, **kw: "IG:554433",
+                id_discoverer=lambda *a, **kw: ("pg1", "ptok", "ig1"),
+            )
+            self.assertEqual(out_due["status"], "PUBLISHED")
+            self.assertEqual(out_due["ig_post_id"], "IG:554433")
+            self.assertEqual(out_due["fb_post_id"], "FB:998877")
+
     # --- #6 Compliance: Blocks 'clinical-grade' & 'Dermatologically Tested', Requires Human Waiver ---
     def test_06_compliance_blocks_clinical_grade_and_self_waiver(self) -> None:
         with self.assertRaises(compliance_check.ComplianceError):
             compliance_check.assert_copy_compliant("Switch to clinical-grade formulas today!")
         with self.assertRaises(compliance_check.ComplianceError):
             compliance_check.assert_copy_compliant("Clean Formula — Dermatologically Tested & Everyday Safe")
+        # Zero silent skincare_haircare default when compliance category is unset
+        rules = compliance_check.load_compliance_rules()
+        self.assertEqual(compliance_check.resolve_brand_category(rules, ""), "")
+        with self.assertRaises(compliance_check.ComplianceError):
+            compliance_check.assert_copy_compliant("Clean everyday essentials", require_category=True)
+
         # Human-signed waiver in approvals.csv unlocks needs_evidence claim
         with tempfile.TemporaryDirectory() as tmp:
             ap = Path(tmp) / "approvals.csv"
@@ -260,6 +478,12 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             account_reach=850.0,
         )
         self.assertEqual(summary["reach"], 850.0)
+
+        # Analytics currency NEVER silently defaults to '$'
+        self.assertEqual(meta_analytics.CURRENCY, "")
+        self.assertEqual(meta_analytics.resolve_analytics_currency({}, {}), "")
+        self.assertEqual(meta_analytics.resolve_analytics_currency({"market": {"currency_symbol": "₹"}}, {}), "₹")
+        self.assertEqual(meta_analytics.resolve_analytics_currency({}, {}, meta_account_currency="INR"), "INR ")
 
     # --- #12 Health Monitor: 3x Spend Spike, +50% CPA, Unapproved ACTIVE Campaign ---
     def test_12_red_flag_watch_spend_spikes_and_unapproved_active(self) -> None:
@@ -296,7 +520,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
         http_client.request_with_retry("POST", "https://example.org/send", base_delay_s=0.01, session=sess)
         self.assertEqual(sess.request.call_count, 1)
 
-        # Upload retry after pre-send ConnectionError still sends full non-empty bytes
+        # Upload retry after strictly pre-connect ConnectTimeout still sends full non-empty bytes
         with tempfile.TemporaryDirectory() as tmp:
             fp = Path(tmp) / "test.png"
             fp.write_bytes(b"PNGDATA12345")
@@ -305,12 +529,25 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 _, data_bytes, _ = kw["files"]["file"]
                 seen_sizes.append(len(data_bytes))
                 if len(seen_sizes) == 1:
-                    raise requests.ConnectionError("transient drop before send")
+                    raise requests.ConnectTimeout("transient pre-connect timeout")
                 return mock.MagicMock(status_code=200)
             up_sess = mock.MagicMock()
             up_sess.request.side_effect = _fake_req
             http_client.upload_file_bytes("https://example.org/upload", str(fp), session=up_sess)
             self.assertEqual(seen_sizes, [12, 12])
+
+            # Post-connect ConnectionError (e.g. ConnectionResetError / Connection aborted) MUST NOT auto-retry POST!
+            post_drop_sess = mock.MagicMock()
+            post_drop_sess.request.side_effect = requests.ConnectionError("Connection aborted: RemoteDisconnected")
+            with self.assertRaises(http_client.AmbiguousDeliveryError):
+                http_client.request_with_retry("POST", "https://example.org/send", base_delay_s=0.01, session=post_drop_sess)
+            self.assertEqual(post_drop_sess.request.call_count, 1)
+
+            up_drop_sess = mock.MagicMock()
+            up_drop_sess.request.side_effect = requests.ConnectionError("Connection reset by peer")
+            with self.assertRaises(http_client.AmbiguousDeliveryError):
+                http_client.upload_file_bytes("https://example.org/upload", str(fp), session=up_drop_sess)
+            self.assertEqual(up_drop_sess.request.call_count, 1)
 
     # --- #15, #16, #17, #18, #19 Creative Engine, Zero Raw Colors, Fake-UI Ad Block, QA Gate ---
     def test_15_to_19_creative_engine_and_qa_gate(self) -> None:
@@ -342,6 +579,347 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
         )
         self.assertFalse(qa["pass_a_ok"])
         self.assertGreaterEqual(len(qa["failures"]), 3)
+
+    # --- Onboarding refuses blank country / calling code / timezone / currency / compliance category ---
+    def test_20_onboarding_refuses_missing_country_currency_timezone_or_category(self) -> None:
+        import argparse
+
+        def _mk_args(**overrides):
+            base = dict(
+                country_iso2="IN",
+                calling_code="91",
+                timezone="Asia/Kolkata",
+                currency_code="INR",
+                currency_symbol="₹",
+                compliance_category="apparel_general",
+            )
+            base.update(overrides)
+            return argparse.Namespace(**base)
+
+        # Complete explicit inputs pass
+        onboard_brand.validate_required_onboarding_fields(_mk_args())
+
+        # Any missing or invalid required field raises ValueError (zero silent defaults)
+        for bad in (
+            {"country_iso2": ""},
+            {"calling_code": ""},
+            {"timezone": ""},
+            {"timezone": "Mars/Olympus"},
+            {"currency_code": ""},
+            {"currency_symbol": ""},
+            {"compliance_category": ""},
+        ):
+            with self.assertRaises(ValueError):
+                onboard_brand.validate_required_onboarding_fields(_mk_args(**bad))
+
+    # --- Product Set deferred creation + full rollback (never orphaned) ---
+    def test_21_product_set_rollback_and_live_id_injection(self) -> None:
+        adset = {
+            "promoted_object": {"pixel_id": "PIX_1"},
+            "targeting": {"product_audience_specs": [{"product_set_id": "<STAGED_PRODUCT_SET:S1>"}]},
+        }
+        creative = {"format": "CATALOG", "product_set_id": "<STAGED_PRODUCT_SET:S1>"}
+        meta_ads_campaign_builder.inject_live_product_set_id(adset, creative, "PSET_LIVE_9", "PC")
+        self.assertEqual(adset["promoted_object"]["product_set_id"], "PSET_LIVE_9")
+        self.assertEqual(adset["targeting"]["product_audience_specs"][0]["product_set_id"], "PSET_LIVE_9")
+        self.assertEqual(creative["product_set_id"], "PSET_LIVE_9")
+
+        # Full rollback deletes BOTH campaign and product set
+        deleted_urls = []
+        def _fake_del(method, url, **kw):
+            deleted_urls.append((method, url))
+            r = mock.MagicMock(status_code=200)
+            r.json.return_value = {"success": True}
+            return r
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", side_effect=_fake_del):
+            st, orphans = meta_ads_campaign_builder.rollback_created_meta_objects(
+                "https://graph.facebook.com/v22.0", "tok", campaign_id="CAMP_77", product_set_id="PSET_99"
+            )
+        self.assertEqual(st, "FAILED_ROLLED_BACK")
+        self.assertEqual(orphans, [])
+        self.assertEqual(deleted_urls, [
+            ("DELETE", "https://graph.facebook.com/v22.0/CAMP_77"),
+            ("DELETE", "https://graph.facebook.com/v22.0/PSET_99"),
+        ])
+
+        # Partial delete failure flags FAILED_ORPHANED_NEEDS_CLEANUP with the remaining product set ID
+        def _fail_pset(method, url, **kw):
+            if url.endswith("PSET_99"):
+                raise RuntimeError("Meta 500")
+            r = mock.MagicMock(status_code=200)
+            r.json.return_value = {"success": True}
+            return r
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", side_effect=_fail_pset):
+            st2, orphans2 = meta_ads_campaign_builder.rollback_created_meta_objects(
+                "https://graph.facebook.com/v22.0", "tok", campaign_id="CAMP_77", product_set_id="PSET_99"
+            )
+        self.assertEqual(st2, "FAILED_ORPHANED_NEEDS_CLEANUP")
+        self.assertTrue(any("product_set:PSET_99" in o for o in orphans2))
+
+    # --- Modular 6 Distinct Layout Families, Advisory Variety (No Lockout), & Reference Mood Extraction ---
+    def test_22_six_distinct_layouts_advisory_variety_and_reference_mood(self) -> None:
+        cfg = render_designs.load_layout_families()
+        fams = cfg.get("families") or []
+        self.assertEqual(len(fams), 6)
+        self.assertFalse(cfg.get("enforce_lockout", True))
+        # Every family maps to its OWN distinct renderer (not 3 recycled renderers)
+        self.assertEqual(len({f["renderer"] for f in fams}), 6)
+
+        pal = {
+            "bg": (244, 241, 234, 255),
+            "card": (30, 36, 43, 255),
+            "seal_bg": (20, 23, 26, 255),
+            "accent": (217, 164, 65, 255),
+            "accent_light": (243, 229, 171, 255),
+            "text": (255, 255, 255, 255),
+            "text_muted": (226, 238, 231, 255),
+            "danger": (190, 55, 50, 255),
+            "danger_card": (58, 22, 20, 255),
+        }
+        meta = {"brand_name": "Demo Co", "domain": "demo-co.example"}
+        copy = {
+            "headline": "Daily Clean Ritual",
+            "subhead": "Lightweight everyday essentials",
+            "cta": "SHOP TODAY",
+            "stat_value": "4.9 ★",
+            "stat_label": "From 1,200+ verified reviews",
+            "callouts": [
+                {"title": "Botanical", "benefit": "Gentle daily formula"},
+                {"title": "Fast Absorb", "benefit": "Zero greasy feel"},
+                {"title": "Small Batch", "benefit": "Freshly crafted"},
+            ],
+            "mistake_left": ["Heavy residue", "Harsh sulfates"],
+            "mistake_right": ["Lightweight glow", "Gentle cleansers"],
+            "ritual_steps": [
+                {"title": "Step 1", "line": "Apply 2 drops"},
+                {"title": "Step 2", "line": "Massage gently"},
+                {"title": "Step 3", "line": "Rinse clean"},
+            ],
+        }
+        logo = Image.new("RGBA", (120, 120), (20, 23, 26, 255))
+        bottle = Image.new("RGBA", (220, 460), (180, 130, 75, 255))
+        studio = Image.new("RGBA", (600, 600), (235, 226, 210, 255))
+        badges = [Image.new("RGBA", (120, 120), (217, 164, 65, 255)) for _ in range(4)]
+
+        # Render all 6 families and prove each generates a genuinely distinct image
+        rendered_digests = set()
+        for f in fams:
+            im = render_designs.render_layout_family(
+                f["renderer"],
+                w=540,
+                h=675,
+                pal=pal,
+                meta=meta,
+                copy=copy,
+                logo=logo,
+                bottle=bottle,
+                studio_bg=studio,
+                flatlay_bg=studio,
+                badges=badges,
+                style=f["style"],
+                aspect="4:5",
+            )
+            self.assertEqual(im.size, (540, 675))
+            rendered_digests.add(im.tobytes())
+        self.assertEqual(len(rendered_digests), 6)
+
+        # Advisory variety: suggests avoiding last N posts WITHOUT locking out explicit user choice
+        with tempfile.TemporaryDirectory() as tmp:
+            clog = Path(tmp) / "content_log.md"
+            clog.write_text(
+                "| Date | Layout |\n|---|---|\n"
+                "| 2026-01-01 | hero_editorial |\n"
+                "| 2026-01-02 | stat_callout |\n",
+                encoding="utf-8",
+            )
+            sug = render_designs.suggest_layout_families(
+                requested_families=["stat_callout"], avoid_repeat_last_n=5, content_log_path=clog
+            )
+            self.assertIn("stat_callout", sug["recently_used"])
+            self.assertNotIn("stat_callout", sug["fresh_suggestions"])
+            self.assertIn("Honoring your selection", sug["advisory_note"])
+            # Explicit pick still resolves to stat_callout (no lockout)
+            self.assertEqual(render_designs.pick_layout_family("stat_callout", content_log_path=clog)["id"], "stat_callout")
+
+            # Reference style extraction: dark moody vs bright minimal images
+            dark_ref = Path(tmp) / "dark_ref.png"
+            dark_im = Image.new("RGB", (120, 120), (18, 20, 26))
+            ImageDraw.Draw(dark_im).rectangle([40, 40, 80, 80], fill=(220, 150, 30))
+            dark_im.save(dark_ref)
+            d_style = render_designs.extract_reference_style(str(dark_ref))
+            self.assertEqual(d_style["mood"], "dark_moody")
+            self.assertEqual(d_style["suggested_layout_family"], "dark_spotlight")
+            blended_pal = render_designs.apply_reference_mood_to_palette(pal, d_style)
+            self.assertNotEqual(blended_pal["accent"], pal["accent"])
+
+            bright_ref = Path(tmp) / "bright_ref.png"
+            bright_im = Image.new("RGB", (120, 120), (242, 240, 236))
+            ImageDraw.Draw(bright_im).rectangle([45, 45, 75, 75], fill=(215, 205, 195))
+            bright_im.save(bright_ref)
+            b_style = render_designs.extract_reference_style(str(bright_ref))
+            self.assertEqual(b_style["mood"], "bright_minimal")
+            self.assertEqual(b_style["suggested_layout_family"], "minimal_product_poster")
+
+    # --- Regression Suite for Bugs #1-#8 (MCP tools/list, Combined WA Dedup, FB Double-Post, Currency Offsets, Money Math, BOM) ---
+    def test_23_mcp_tools_list_wa_combined_dedup_fb_reconcile_and_currency_offsets(self) -> None:
+        # #1: MCP get_combined_tools() must not crash and must filter via REMOTE_READONLY_ALLOWLIST_RE
+        with mock.patch.object(meta_mcp_server, "load_env", return_value={"META_ACCESS_TOKEN": "live_tok_123"}):
+            with mock.patch.object(
+                meta_mcp_server,
+                "call_remote_meta_mcp",
+                return_value={
+                    "result": {
+                        "tools": [
+                            {"name": "getInsights", "description": "read"},
+                            {"name": "createAdSet", "description": "write"},
+                            {"name": "updateCampaign", "description": "write"},
+                            {"name": "listCampaigns", "description": "read"},
+                        ]
+                    }
+                },
+            ):
+                names = [t["name"] for t in meta_mcp_server.get_combined_tools()]
+        self.assertIn("getInsights", names)
+        self.assertIn("listCampaigns", names)
+        self.assertNotIn("createAdSet", names)
+        self.assertNotIn("updateCampaign", names)
+
+        # #2: Combined WhatsApp message ("ORD-1,ORD-2") must NOT re-plan daily on Day 2, and phone cooldown blocks new order within 14d
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            rules_p = tp / "rules.json"
+            rules_p.write_text(
+                json.dumps({
+                    "defaults": {"country_code": "91", "repurchase_days": 30, "window_days": 14, "min_days_between_reminders": 14, "enabled": True},
+                    "rules": {
+                        "serum-a": {"enabled": True, "product_name": "Serum A", "product_url": "https://shop.realstore.co/p/a", "offer_hook": "Restock A."},
+                        "wash-b": {"enabled": True, "product_name": "Wash B", "product_url": "https://shop.realstore.co/p/b", "offer_hook": "Restock B."},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            orders_p = tp / "orders.csv"
+            orders_p.write_text(
+                "order_id,customer_name,phone,sku_id,purchase_date,qty,whatsapp_opt_in,opt_in_source,opt_in_timestamp\n"
+                "ORD-1,Asha,9000011111,serum-a,2026-05-01,1,yes,checkout_checkbox,2026-05-01T10:00:00Z\n"
+                "ORD-2,Asha,9000011111,wash-b,2026-05-01,1,yes,checkout_checkbox,2026-05-01T10:00:00Z\n"
+                "ORD-3,Asha,9000011111,serum-a,2026-05-02,1,yes,checkout_checkbox,2026-05-02T10:00:00Z\n",
+                encoding="utf-8",
+            )
+            live_log = tp / "sent_log.csv"
+            live_log.write_text(
+                "timestamp_utc,mode,reminder_id,order_id,phone_e164,sku_id,status,meta_message_id,error\n"
+                "2026-06-05T09:00:00Z,live,WA-20260605-0001,\"ORD-1,ORD-2\",919000011111,\"serum-a,wash-b\",SENT,wamid.1,\n",
+                encoding="utf-8",
+            )
+            planned_day2, skipped_day2 = whatsapp_repurchase.plan_due_reminders(
+                str(orders_p), "2026-06-06", rules_path=str(rules_p), suppression_csv=str(tp / "sup.csv"), live_log_csv=str(live_log), skipped_csv=str(tp / "skip.csv"), default_cc_override="91"
+            )
+            self.assertEqual(len(planned_day2), 0)
+            reasons = {s["order_id"]: s["skip_reason"] for s in skipped_day2}
+            self.assertEqual(reasons.get("ORD-1"), "already_sent_or_in_flight")
+            self.assertEqual(reasons.get("ORD-2"), "already_sent_or_in_flight")
+            self.assertIn("phone_cooldown_active", reasons.get("ORD-3", ""))
+
+            # #4 & #6: Facebook pre-post guard + read-only reconciliation prevents double-posting
+            qcsv = str(tp / "social_q.csv")
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            row_fb = {
+                "post_id": "POST-FB-REC",
+                "created_at": now_str,
+                "scheduled_time": "Immediate upon approval",
+                "sku_id": "serum-a",
+                "platforms": "FB",
+                "media_type": "IMAGE",
+                "local_media_path": "outputs/demo.png",
+                "public_media_url": "https://cdn.realstore.co/demo.png",
+                "caption": "Fresh clean care for everyday glow.",
+                "approval_status": "PENDING_APPROVAL",
+                "fb_review_mode": "LOCAL_ONLY",
+                "fb_post_id": "",
+                "ig_post_id": "",
+                "meta_post_ids": "",
+                "preview_notes": "",
+            }
+            row_fb["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_fb)
+            meta_organic_scheduler.write_queue([row_fb], qcsv)
+
+            # Case A: drop after send, reconciler finds live post -> saved cleanly, zero duplicate
+            res_rec = meta_organic_scheduler.execute_publish_approved(
+                "POST-FB-REC",
+                content_hash=row_fb["content_hash"],
+                queue_csv=qcsv,
+                env={"META_ACCESS_TOKEN": "tok", "BRAND_TIMEZONE": "Asia/Kolkata"},
+                id_discoverer=lambda t, e: ("PG1", "PTOK", "IG1"),
+                fb_publisher=mock.MagicMock(side_effect=http_client.AmbiguousDeliveryError("reset")),
+                fb_reconciler=lambda *a, **kw: "FB:RECONCILED_77",
+            )
+            self.assertEqual(res_rec["fb_post_id"], "FB:RECONCILED_77")
+            self.assertEqual(res_rec["status"], "PUBLISHED")
+
+            # Case B: drop after send, reconciler finds nothing -> marked FB_UNKNOWN_VERIFY_IN_META & rerun refuses double-post
+            row_fb2 = dict(row_fb, post_id="POST-FB-UNK", fb_post_id="", approval_status="PENDING_APPROVAL")
+            row_fb2["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_fb2)
+            meta_organic_scheduler.write_queue([row_fb2], qcsv)
+            m_fb = mock.MagicMock(side_effect=http_client.AmbiguousDeliveryError("reset"))
+            with self.assertRaises(http_client.AmbiguousDeliveryError):
+                meta_organic_scheduler.execute_publish_approved(
+                    "POST-FB-UNK",
+                    content_hash=row_fb2["content_hash"],
+                    queue_csv=qcsv,
+                    env={"META_ACCESS_TOKEN": "tok", "BRAND_TIMEZONE": "Asia/Kolkata"},
+                    id_discoverer=lambda t, e: ("PG1", "PTOK", "IG1"),
+                    fb_publisher=m_fb,
+                    fb_reconciler=lambda *a, **kw: "",
+                )
+            self.assertEqual(m_fb.call_count, 1)
+            with self.assertRaises(RuntimeError):
+                meta_organic_scheduler.execute_publish_approved(
+                    "POST-FB-UNK",
+                    content_hash=row_fb2["content_hash"],
+                    queue_csv=qcsv,
+                    env={"META_ACCESS_TOKEN": "tok", "BRAND_TIMEZONE": "Asia/Kolkata"},
+                    id_discoverer=lambda t, e: ("PG1", "PTOK", "IG1"),
+                    fb_publisher=m_fb,
+                    fb_reconciler=lambda *a, **kw: "",
+                )
+            self.assertEqual(m_fb.call_count, 1)  # Refused to double-post!
+
+        # #3: Rollback preserves older reused campaign (campaign_id="" passed when created_campaign_this_run is False)
+        del_calls = []
+        def _rec_del(method, url, **kw):
+            del_calls.append(url)
+            r = mock.MagicMock(status_code=200)
+            r.json.return_value = {"success": True}
+            return r
+        with mock.patch.object(meta_ads_campaign_builder, "request_with_retry", side_effect=_rec_del):
+            st_rb, orph_rb = meta_ads_campaign_builder.rollback_created_meta_objects(
+                "https://graph.facebook.com/v22.0", "tok", campaign_id="", product_set_id="PSET_NEW_1"
+            )
+        self.assertEqual(st_rb, "FAILED_ROLLED_BACK")
+        self.assertEqual(del_calls, ["https://graph.facebook.com/v22.0/PSET_NEW_1"])
+
+        # #5: Meta currency minor-unit offsets (0-dec, 2-dec, 3-dec) + negative unit margin check
+        self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(500, "INR"), (50000, 100))
+        self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(12.50, "USD"), (1250, 100))
+        for zero_cur in ("JPY", "HUF", "TWD", "ISK", "KRW", "VND", "CLP"):
+            self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(5000, zero_cur), (5000, 1))
+        for three_cur in ("KWD", "BHD", "OMR", "JOD", "TND"):
+            self.assertEqual(meta_ads_campaign_builder.convert_budget_to_minor_units(10.500, three_cur), (10500, 1000))
+        with self.assertRaises(ValueError):
+            meta_ads_campaign_builder.convert_budget_to_minor_units(10.5, "JPY")
+        with self.assertRaises(ValueError):
+            meta_ads_campaign_builder.convert_budget_to_minor_units(0, "USD")
+
+        neg_ue = meta_analytics.compute_unit_economics_thresholds(
+            products_data={"products": [{"variants": [{"price": 100, "cogs": 90}], "unit_economics": {"shipping_cost": 20}}]},
+            brand_tokens={},
+        )
+        self.assertLessEqual(neg_ue["gross_margin_pct"], 0.0)
+        self.assertIsNone(neg_ue["break_even_roas"])
+
+        # #8a: Zero UTF-8 BOM in scripts/whatsapp_repurchase.py
+        self.assertFalse((ROOT / "scripts" / "whatsapp_repurchase.py").read_bytes().startswith(b"\xef\xbb\xbf"))
 
 
 if __name__ == "__main__":

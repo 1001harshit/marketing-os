@@ -24,12 +24,13 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from http_client import meta_graph_url, meta_paginate, request_with_retry  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
 DEFAULT_AD_ACCOUNT = "act_XXXXXXXXXXXX"
 DEFAULT_CUTOFF_DATE = os.getenv("ANALYTICS_CUTOFF_DATE", "2026-01-01")
-CURRENCY = os.getenv("BRAND_CURRENCY_SYMBOL", "$")
-CAMPAIGNS_CSV = "outputs/meta_campaigns_registry.csv"
-LATEST_HEALTH_JSON = "outputs/analytics/latest_ads_health.json"
+CURRENCY = ""  # Zero silent '$' default — resolved from brand_tokens.json, .env, or live Meta Ad Account currency
+CAMPAIGNS_CSV = str(studio_paths.META_CAMPAIGNS_CSV)
+LATEST_HEALTH_JSON = str(studio_paths.ADS_HEALTH_JSON)
 
 ACTION_KEYS = {
     "lpv": ["landing_page_view", "omni_landing_page_view"],
@@ -102,8 +103,8 @@ def compute_unit_economics_thresholds(
     Derive Break-Even ROAS, RTO-Adjusted Break-Even ROAS, Win ROAS, and Leak Spend thresholds
     STRICTLY from configured catalog COGS/shipping/margin (never fabricates fake 35 / 60% / 10% fallbacks).
     """
-    pdata = products_data if products_data is not None else load_json_if_exists("brand/products.json")
-    btok = brand_tokens if brand_tokens is not None else load_json_if_exists("brand/brand_tokens.json")
+    pdata = products_data if products_data is not None else load_json_if_exists(str(studio_paths.PRODUCTS_JSON))
+    btok = brand_tokens if brand_tokens is not None else load_json_if_exists(str(studio_paths.BRAND_TOKENS_JSON))
     store_ue = pdata.get("store_unit_economics") or btok.get("unit_economics") or {}
 
     margin_samples: List[float] = []
@@ -125,7 +126,7 @@ def compute_unit_economics_thresholds(
             price_samples.append(price)
             cogs = v.get("cogs") if v.get("cogs") is not None else p_ue.get("cogs")
             if cogs is not None:
-                net_contrib = max(0.0, price - float(cogs) - ship)
+                net_contrib = price - float(cogs) - ship
                 margin_samples.append((net_contrib / price) * 100.0)
 
     explicit_margin = store_ue.get("gross_margin_pct")
@@ -162,10 +163,31 @@ def compute_unit_economics_thresholds(
             "min_clicks_for_leak": min_clicks,
         }
 
-    avg_price = (sum(price_samples) / len(price_samples)) if price_samples else None
+    avg_price = (sum(price_samples) / len(price_samples)) if price_samples else (
+        float(store_ue["avg_price"]) if store_ue.get("avg_price") else None
+    )
     derived_margin_pct = (sum(margin_samples) / len(margin_samples)) if margin_samples else float(explicit_margin)
     gross_margin_pct = float(gross_margin_pct_override) if gross_margin_pct_override is not None else derived_margin_pct
-    gross_margin_pct = min(max(gross_margin_pct, 5.0), 99.0)
+    if gross_margin_pct <= 0.0:
+        return {
+            "configured": True,
+            "note": f"WARNING: Non-positive unit margin ({gross_margin_pct:.2f}% — COGS + shipping >= selling price). Unprofitable at any ROAS!",
+            "avg_catalog_price": round(avg_price, 2) if avg_price else None,
+            "gross_margin_pct": round(gross_margin_pct, 2),
+            "rto_pct": float(rto_pct_override) if rto_pct_override is not None else float(store_ue.get("target_rto_pct") or 0.0),
+            "break_even_roas": None,
+            "rto_adjusted_break_even_roas": None,
+            "win_roas_threshold": None,
+            "target_cpa": None,
+            "target_cost_per_chat": None,
+            "leak_spend_threshold": None,
+            "fatigue_frequency_threshold": fatigue_thresh,
+            "min_purchases_for_win": min_purch,
+            "min_chats_for_win": min_chats,
+            "min_clicks_for_leak": min_clicks,
+            "budget_sizing": None,
+        }
+    gross_margin_pct = min(gross_margin_pct, 99.0)
     margin_ratio = gross_margin_pct / 100.0
 
     default_rto = (sum(rto_samples) / len(rto_samples)) if rto_samples else float(store_ue.get("target_rto_pct") or 0.0)
@@ -233,6 +255,9 @@ def load_registered_campaign_ids(csv_path: str = CAMPAIGNS_CSV) -> Tuple[Set[str
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
+                st = (row.get("status") or "").strip()
+                if st in ("FAILED_ROLLED_BACK", "FAILED"):
+                    continue
                 cid = (row.get("meta_campaign_id") or "").strip()
                 cname = (row.get("campaign_name") or "").strip()
                 if cid and cid not in ("STAGED_ONLY", "PENDING_TOKEN", "READY"):
@@ -607,7 +632,7 @@ def build_ads_markdown(
         lines.append(f"> [!NOTE] **Learning-Phase AdSets ({len(learning_adsets)}):** `{', '.join(learning_adsets[:6])}` — avoid premature edits until learning stabilizes.")
         lines.append("")
 
-    if os.path.exists("outputs/shopify_store_audit.md") and purch > 0:
+    if studio_paths.SHOPIFY_AUDIT_MD.exists() and purch > 0:
         lines.append("> [!NOTE] **Shopify Order Reconciliation:** Compare Meta-attributed purchases above against verified Shopify orders in `outputs/shopify_store_audit.md` (Meta's 7d-click/1d-view window can over-attribute vs. last-click Shopify UTM orders).")
         lines.append("")
 
@@ -786,11 +811,56 @@ def fetch_organic_markdown(token: str, graph_base: str) -> str:
     return "\n".join(lines)
 
 
+def resolve_analytics_currency(
+    brand_tokens: Dict[str, Any],
+    env: Dict[str, str],
+    meta_account_currency: str = "",
+) -> str:
+    """Resolve display currency prefix with ZERO silent '$' default.
+
+    Priority:
+      1) brand/brand_tokens.json -> market.currency_symbol / currency_symbol
+      2) .env / environment BRAND_CURRENCY_SYMBOL
+      3) brand/brand_tokens.json -> market.currency_code / currency_code (e.g. 'INR ')
+      4) Live Meta Ad Account billing currency (e.g. 'INR ', 'USD ')
+      5) '' (unitless — never silently assumes '$')
+    """
+    market = (brand_tokens or {}).get("market") or {}
+    sym = (
+        str(market.get("currency_symbol") or (brand_tokens or {}).get("currency_symbol") or "").strip()
+        or str((env or {}).get("BRAND_CURRENCY_SYMBOL") or os.getenv("BRAND_CURRENCY_SYMBOL") or "").strip()
+    )
+    if sym:
+        return sym
+    code = (
+        str(market.get("currency_code") or (brand_tokens or {}).get("currency_code") or "").strip().upper()
+        or str((env or {}).get("BRAND_CURRENCY_CODE") or os.getenv("BRAND_CURRENCY_CODE") or "").strip().upper()
+        or str(meta_account_currency or "").strip().upper()
+    )
+    return f"{code} " if code else ""
+
+
+def fetch_ad_account_currency(token: str, ad_account_id: str, graph_base: str) -> str:
+    """Read Meta Ad Account billing currency (ISO-4217) via Graph API."""
+    if not token or not ad_account_id or "XXXX" in ad_account_id:
+        return ""
+    try:
+        res = request_with_retry(
+            "GET",
+            f"{graph_base}/{ad_account_id}",
+            params={"fields": "currency", "access_token": token},
+            timeout=20,
+        ).json()
+        return str(res.get("currency") or "").strip().upper()
+    except Exception:
+        return ""
+
+
 def main() -> None:
     global CURRENCY
     env = load_env()
-    brand_tokens = load_json_if_exists("brand/brand_tokens.json")
-    CURRENCY = env.get("BRAND_CURRENCY_SYMBOL") or os.getenv("BRAND_CURRENCY_SYMBOL") or str(brand_tokens.get("currency_symbol") or CURRENCY)
+    brand_tokens = load_json_if_exists(str(studio_paths.BRAND_TOKENS_JSON))
+    CURRENCY = resolve_analytics_currency(brand_tokens, env)
     default_acc = env.get("META_AD_ACCOUNT_ID") or os.getenv("META_AD_ACCOUNT_ID") or DEFAULT_AD_ACCOUNT
     campaign_prefix = env.get("CAMPAIGN_PREFIX") or os.getenv("CAMPAIGN_PREFIX") or "BMS"
     graph_base = meta_graph_url(env)
@@ -836,9 +906,13 @@ def main() -> None:
         if args.scope == "organic":
             md = fetch_organic_markdown(token, graph_base)
         else:
+            acct_cur = fetch_ad_account_currency(token, args.ad_account, graph_base)
+            if not CURRENCY and acct_cur:
+                CURRENCY = resolve_analytics_currency(brand_tokens, env, meta_account_currency=acct_cur)
             target = args.campaign_id if (args.scope == "campaign" and args.campaign_id) else args.ad_account
             data = {
                 "ad_account_id": args.ad_account,
+                "account_currency": acct_cur,
                 "campaign_metadata": fetch_campaign_metadata(token, args.ad_account, graph_base),
                 "adset_metadata": fetch_adset_metadata(token, args.ad_account, graph_base),
                 "account_summary": fetch_insights(token, args.ad_account, graph_base, "account", args.date_preset),
@@ -855,7 +929,7 @@ def main() -> None:
             )
 
     now_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    out_path = args.out or os.path.join("outputs", "analytics", f"{now_date}_{args.scope}_{args.cohort}_{args.depth}.md")
+    out_path = args.out or str(studio_paths.ANALYTICS_DIR / f"{now_date}_{args.scope}_{args.cohort}_{args.depth}.md")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(md)

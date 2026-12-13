@@ -10,8 +10,9 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 from http_client import meta_graph_url, meta_paginate, request_with_retry  # noqa: E402
+import paths as studio_paths  # noqa: E402
 
-PRODUCTS_JSON = "brand/products.json"
+PRODUCTS_JSON = str(studio_paths.PRODUCTS_JSON)
 
 
 def load_env(path: str = ".env") -> Dict[str, str]:

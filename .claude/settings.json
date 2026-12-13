@@ -1,13 +1,34 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
+    "deny": [
+      "Edit(.claude/settings.json)",
+      "Write(.claude/settings.json)",
+      "Edit(.codex/config.toml)",
+      "Write(.codex/config.toml)",
+      "Edit(ops/approvals.csv)",
+      "Write(ops/approvals.csv)",
+      "Edit(scripts/human_gate.py)",
+      "Write(scripts/human_gate.py)",
+      "Bash(*.claude/settings.json*)",
+      "Bash(*.codex/config.toml*)",
+      "Bash(*ops/approvals.csv*)",
+      "Bash(*scripts/human_gate.py*)"
+    ],
     "ask": [
       "Bash(*send-approved*)",
       "Bash(*publish-approved*)",
+      "Bash(*publish-due-ig*)",
       "Bash(*--confirm-live*)",
       "Bash(*ops.py decide*)",
       "Bash(*meta_ads_campaign_builder.py*)",
-      "Bash(*meta_mcp_server.py*)"
+      "Bash(*meta_mcp_server.py*)",
+      "Bash(*python -c*)",
+      "Bash(*python3 -c*)",
+      "Bash(*python -m*)",
+      "Bash(*bash -c*)",
+      "Bash(*bash -lc*)",
+      "Bash(*sh -c*)"
     ]
   }
 }

@@ -127,9 +127,24 @@ def compute_onboarding_status() -> Dict[str, Any]:
 
     brand_name = tokens.get("brand_name", "Your Brand")
     website = tokens.get("website", "https://example-brand.com")
+    market = tokens.get("market") or {}
+    compliance = tokens.get("compliance") or {}
+    missing_market_or_compliance = [
+        k
+        for k, v in (
+            ("country_iso2", market.get("country_iso2") or tokens.get("default_country")),
+            ("calling_code", market.get("calling_code") or tokens.get("default_country_code")),
+            ("timezone", market.get("timezone")),
+            ("currency_code", market.get("currency_code") or tokens.get("currency_code")),
+            ("currency_symbol", market.get("currency_symbol") or tokens.get("currency_symbol")),
+            ("compliance_category", compliance.get("category") or tokens.get("compliance_category")),
+        )
+        if not str(v or "").strip()
+    ]
     is_configured = (
         brand_name not in ("", "Your Brand", "Acme Care")
         and "example-brand.com" not in website
+        and not missing_market_or_compliance
     )
 
     logo_ok = (ROOT / "brand" / "assets" / "logo" / "logo_main.png").exists()
@@ -154,6 +169,7 @@ def compute_onboarding_status() -> Dict[str, Any]:
 
     return {
         "is_configured": is_configured,
+        "missing_required_fields": missing_market_or_compliance,
         "brand_name": brand_name,
         "website": website,
         "instagram_handle": tokens.get("instagram_handle", "@your_brand"),
@@ -171,6 +187,33 @@ def compute_onboarding_status() -> Dict[str, Any]:
         },
         "env_setup_note": "Copy .env.example to .env locally to enable Meta/Shopify/Apify/WhatsApp connectors. Never paste API keys in chat.",
     }
+
+
+def validate_required_onboarding_fields(args: argparse.Namespace) -> None:
+    """Enforce required brand market & compliance inputs when writing brand_tokens.json (zero silent defaults)."""
+    missing: List[str] = []
+    if not re.match(r"^[A-Za-z]{2}$", (args.country_iso2 or "").strip()):
+        missing.append("--country-iso2 (2-letter ISO code, e.g. IN, US, GB)")
+    if not re.sub(r"\D", "", args.calling_code or ""):
+        missing.append("--calling-code (digits without '+', e.g. 91, 1, 44)")
+    if not (args.timezone or "").strip():
+        missing.append("--timezone (valid IANA timezone, e.g. Asia/Kolkata, America/New_York)")
+    if not re.match(r"^[A-Za-z]{3}$", (args.currency_code or "").strip()):
+        missing.append("--currency-code (3-letter ISO-4217 code, e.g. INR, USD, GBP)")
+    if not (args.currency_symbol or "").strip():
+        missing.append("--currency-symbol (e.g. ₹, $, £)")
+    if not (args.compliance_category or "").strip():
+        missing.append("--compliance-category (skincare_haircare|supplements_wellness|food_beverage|apparel_general|saas_digital|other)")
+    if missing:
+        raise ValueError(
+            "Onboarding refused — missing required fields (zero silent defaults allowed): "
+            + "; ".join(missing)
+            + ". Ask the user in chat for these values and pass them to onboard_brand.py."
+        )
+    try:
+        ZoneInfo(args.timezone.strip())
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Invalid IANA timezone '{args.timezone}'. Example: 'Asia/Kolkata' or 'America/New_York'.") from exc
 
 
 def main() -> int:
@@ -200,7 +243,15 @@ def main() -> int:
     parser.add_argument("--calling-code", default="", help="Country calling code digits without '+' (e.g. 91, 1, 44 — required for local WhatsApp numbers)")
     parser.add_argument("--timezone", default="", help="Valid IANA timezone (e.g. Asia/Kolkata, America/New_York — required)")
     parser.add_argument("--daily-budget-cap", type=float, default=0.0, help="Max daily paid media budget cap in brand currency")
-    parser.add_argument("--compliance-category", default="skincare_haircare", choices=["skincare_haircare", "supplements_wellness", "apparel_general", "saas_digital"])
+    parser.add_argument(
+        "--compliance-category",
+        default="",
+        choices=["", "skincare_haircare", "supplements_wellness", "food_beverage", "apparel_general", "saas_digital", "other"],
+        help="Industry compliance category (asked at onboarding — zero silent default)",
+    )
+    parser.add_argument("--compliance-region", default="", help="Regulatory region(s), e.g. 'India/ASCI', 'US/FTC', 'UK/ASA', 'EU'")
+    parser.add_argument("--verified-claims", default="", help="Comma-separated evidence-backed claims you hold certificates for (e.g. 'dermatologically tested')")
+    parser.add_argument("--banned-claims", default="", help="Comma-separated custom words/phrases this brand must NEVER use")
     parser.add_argument("--avg-price", type=float, default=0.0, help="Average selling price per order/SKU (for unit economics)")
     parser.add_argument("--avg-cogs", type=float, default=0.0, help="Average product cost / COGS per order")
     parser.add_argument("--avg-shipping", type=float, default=0.0, help="Average shipping/fulfillment cost per order")
@@ -246,6 +297,13 @@ def main() -> int:
         raw_rep = input("Expected Repeat Purchase Rate % (optional): ").strip()
         if raw_rep:
             args.repeat_rate_pct = float(raw_rep)
+        args.compliance_category = (
+            input("Industry Compliance Category (skincare_haircare / supplements_wellness / food_beverage / apparel_general / saas_digital / other — REQUIRED): ").strip()
+            or args.compliance_category
+        )
+        args.compliance_region = input("Regulatory Region (e.g. India/ASCI, US/FTC, UK/ASA, EU): ").strip() or args.compliance_region
+        args.verified_claims = input("Documented / Certificate-Backed Claims on file (comma-separated, optional): ").strip() or args.verified_claims
+        args.banned_claims = input("Custom Banned Words/Claims to block (comma-separated, optional): ").strip() or args.banned_claims
         args.reset_brand = True
 
     if args.timezone:
@@ -286,7 +344,28 @@ def main() -> int:
         (ROOT / d).mkdir(parents=True, exist_ok=True)
 
     tokens_path = ROOT / "brand" / "brand_tokens.json"
-    if not tokens_path.exists() or args.reset_brand:
+    existing_unconfigured = True
+    if tokens_path.exists():
+        try:
+            _existing = json.loads(tokens_path.read_text(encoding="utf-8"))
+            _mkt = _existing.get("market") or {}
+            _cmp = _existing.get("compliance") or {}
+            existing_unconfigured = not all(
+                str(v or "").strip()
+                for v in (
+                    _mkt.get("country_iso2") or _existing.get("default_country"),
+                    _mkt.get("calling_code") or _existing.get("default_country_code"),
+                    _mkt.get("timezone"),
+                    _mkt.get("currency_code") or _existing.get("currency_code"),
+                    _mkt.get("currency_symbol") or _existing.get("currency_symbol"),
+                    _cmp.get("category") or _existing.get("compliance_category"),
+                )
+            )
+        except Exception:
+            existing_unconfigured = True
+
+    if not tokens_path.exists() or args.reset_brand or existing_unconfigured:
+        validate_required_onboarding_fields(args)
         ig_handle = args.instagram if args.instagram.startswith("@") else (
             "@" + args.instagram.rstrip("/").split("/")[-1] if "instagram.com/" in args.instagram else f"@{args.instagram.lstrip('@')}"
         )
@@ -319,7 +398,13 @@ def main() -> int:
                 "currency_symbol": args.currency_symbol.strip(),
                 "daily_budget_cap": args.daily_budget_cap if args.daily_budget_cap > 0 else None,
             },
-            "compliance_category": args.compliance_category,
+            "compliance": {
+                "category": args.compliance_category.strip(),
+                "regulatory_region": args.compliance_region.strip(),
+                "verified_claims": [c.strip() for c in (args.verified_claims or "").split(",") if c.strip()],
+                "custom_banned_claims": [c.strip() for c in (args.banned_claims or "").split(",") if c.strip()],
+            },
+            "compliance_category": args.compliance_category.strip(),
             "language": args.language,
             "default_country": args.country_iso2.strip().upper(),
             "default_country_code": re.sub(r"\D", "", args.calling_code or ""),
@@ -353,7 +438,7 @@ def main() -> int:
                     "label": "Deep Brand Primary & Accent",
                     "bg": args.primary_bg,
                     "card": args.card_bg,
-                    "accent": args.accent_color,
+                    "accent": resolved_accent,
                     "accent_light": "#F3E5AB",
                     "seal_bg": args.seal_black,
                     "text": "#FFFFFF",
@@ -365,7 +450,7 @@ def main() -> int:
                     "label": "Warm Studio Sand & Espresso",
                     "bg": args.secondary_color,
                     "card": args.seal_black,
-                    "accent": args.accent_color,
+                    "accent": resolved_accent,
                     "accent_light": "#F3E5AB",
                     "seal_bg": args.seal_black,
                     "text": "#FFFFFF",
@@ -377,7 +462,7 @@ def main() -> int:
                     "label": "Clean Studio Ivory & Charcoal",
                     "bg": "#F4F1EA",
                     "card": args.primary_bg,
-                    "accent": args.accent_color,
+                    "accent": resolved_accent,
                     "accent_light": "#F5E7C4",
                     "seal_bg": args.seal_black,
                     "text": "#FFFFFF",
@@ -387,16 +472,68 @@ def main() -> int:
                 },
             },
             "typography": {
-                "packaging_serif_font": "Cormorant Garamond, Playfair Display, Georgia, serif",
-                "heading_font": "Poppins, Montserrat, Helvetica, sans-serif",
-                "body_font": "Poppins, sans-serif",
+                "packaging_serif_font": "Playfair Display, Cormorant Garamond, Georgia, serif",
+                "heading_font": "Montserrat, Poppins, Inter, sans-serif",
+                "body_font": "Inter, Poppins, sans-serif",
                 "heading_serif": "Playfair Display",
-                "body_sans": "Poppins",
+                "body_sans": "Inter",
+                "role_files": {},
+                "web_fonts_detected": web_fonts,
             },
             "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         }
         tokens_path.write_text(json.dumps(tokens, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[OK] Wrote {tokens_path}")
+
+    # Persist onboarding unit economics into brand/products.json (store_unit_economics)
+    has_ue_input = any([
+        args.avg_price > 0,
+        args.avg_cogs > 0,
+        args.avg_shipping > 0,
+        args.rto_pct >= 0,
+        args.repeat_rate_pct >= 0,
+    ])
+    if has_ue_input:
+        prod_path = ROOT / "brand" / "products.json"
+        pdata: Dict[str, Any] = json.loads(prod_path.read_text(encoding="utf-8")) if prod_path.exists() else {"products": []}
+        ue = dict(pdata.get("store_unit_economics") or {})
+        if args.avg_price > 0:
+            ue["avg_price"] = round(args.avg_price, 2)
+        if args.avg_cogs > 0:
+            ue["avg_cogs"] = round(args.avg_cogs, 2)
+        if args.avg_shipping > 0:
+            ue["default_shipping_cost"] = round(args.avg_shipping, 2)
+        if args.rto_pct >= 0:
+            ue["target_rto_pct"] = round(args.rto_pct, 2)
+        if args.repeat_rate_pct >= 0:
+            ue["repeat_rate_pct"] = round(args.repeat_rate_pct, 2)
+        if args.avg_price > 0 and args.avg_cogs > 0:
+            ship = max(0.0, args.avg_shipping)
+            contrib = max(0.0, args.avg_price - args.avg_cogs - ship)
+            ue["gross_margin_pct"] = round((contrib / args.avg_price) * 100.0, 2)
+        pdata["store_unit_economics"] = ue
+        prod_path.write_text(json.dumps(pdata, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[OK] Saved store_unit_economics into {prod_path}")
+
+    # Persist onboarding compliance settings into brand/compliance_rules.json (zero silent category fallback)
+    if args.compliance_category or args.compliance_region or args.verified_claims or args.banned_claims:
+        cr_path = ROOT / "brand" / "compliance_rules.json"
+        if cr_path.exists():
+            cr = json.loads(cr_path.read_text(encoding="utf-8"))
+            if args.compliance_category:
+                cr["default_category"] = args.compliance_category.strip()
+            if args.compliance_region:
+                cr["brand_regulatory_region"] = args.compliance_region.strip()
+            if args.verified_claims:
+                cr["brand_verified_claims"] = [c.strip() for c in args.verified_claims.split(",") if c.strip()]
+            if args.banned_claims:
+                existing_bp = list(cr.get("banned_phrases") or [])
+                for b in [x.strip() for x in args.banned_claims.split(",") if x.strip()]:
+                    if b not in existing_bp:
+                        existing_bp.append(b)
+                cr["banned_phrases"] = existing_bp
+            cr_path.write_text(json.dumps(cr, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"[OK] Updated brand compliance rules in {cr_path}")
 
     reg_path = ROOT / "outputs" / "outputs_registry.csv"
     if not reg_path.exists():
