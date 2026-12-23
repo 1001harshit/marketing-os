@@ -1,0 +1,16 @@
+{
+  "name": "Example Dental Care",
+  "phone": "+91 98765 43210",
+  "website": "https://dental.example.com",
+  "review_link": "",
+  "primary_category": "Dentist",
+  "additional_categories": [],
+  "description": "",
+  "services": [],
+  "regular_hours": ["Mo-Sa 10:00-19:00"],
+  "holiday_hours_checked": null,
+  "photo_count": null,
+  "review_count": null,
+  "average_rating": null,
+  "days_since_last_post": null
+}

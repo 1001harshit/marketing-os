@@ -32,7 +32,8 @@ RUN uv pip install --system --no-cache \
     opencv-python-headless==4.11.0.86 \
     imageio==2.37.0 \
     imageio-ffmpeg==0.6.0 \
-    pytest==8.3.5
+    pytest==8.3.5 \
+    anthropic==2.25.0
 
 RUN uv pip install --system --no-cache \
     kokoro-onnx==0.4.7 \

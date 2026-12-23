@@ -1,6 +1,6 @@
 # Start Here — Brand Marketing Studio
 
-Welcome! This studio gives your team **3 collaborating AI Pods** (with blind critics, glass-box `thinking.md` traces, and `T1–T4` human safety gates) **plus 13 standalone specialist tools** — all running inside Docker with zero host installs.
+Welcome! This studio gives your team **3 collaborating AI Pods** (with blind critics, glass-box `thinking.md` traces, and `T1–T4` human safety gates) **plus 15 standalone specialist tools** — all running inside Docker with zero host installs.
 
 ---
 

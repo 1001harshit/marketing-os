@@ -21,8 +21,8 @@ Everything (`Pillow`, `imageio-ffmpeg`, `opencv-python-headless`, `kokoro-onnx`,
 Want to see the 3-Pod pipeline, `thinking.md` traces, `v1 ↔ v2` visual diff, and `@Agent` iteration UI before adding your own brand? Boot the Docker HQ server right away:
 
 ```bash
-docker run -d --rm --name brand-studio-hq -p 8765:8765 -v "$PWD:/workspace" -w /workspace \
-  brand-studio-devcontainer:latest python scripts/hq_server.py
+docker run -d --rm --name brand-studio-hq -p 127.0.0.1:8765:8765 -v "$PWD:/workspace" -w /workspace \
+  brand-studio-devcontainer:latest python scripts/hq_server.py --host 0.0.0.0
 ```
 
 Open **`http://localhost:8765`** in your browser (or open [`ops/hq.html`](ops/hq.html) directly offline).

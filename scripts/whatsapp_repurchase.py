@@ -30,6 +30,7 @@ if str(ROOT / "scripts") not in sys.path:
 
 from compliance_check import assert_copy_compliant, assert_not_placeholder  # noqa: E402
 from http_client import AmbiguousDeliveryError, meta_graph_url, request_with_retry  # noqa: E402
+from approval_record import APPROVAL_FIELDS, record_approval, require_recorded_approval  # noqa: E402
 from human_gate import compute_content_hash, require_single_item_approval  # noqa: E402
 import paths as studio_paths  # noqa: E402
 
@@ -54,6 +55,7 @@ QUEUE_HEADERS = [
     "offer_hook", "product_url", "opt_in_source", "opt_in_timestamp",
     "content_hash", "preview_text", "approval_status", "send_mode",
     "meta_message_id", "notes",
+    *APPROVAL_FIELDS,
 ]
 
 LOG_HEADERS = [
@@ -581,12 +583,13 @@ def send_single_reminder(
         return {"reminder_id": reminder_id, "status": "MOCK_SENT", "meta_message_id": mock_id}
 
     # Live send requires single-item, hash-locked, time-bounded human approval (#2)
+    approved_at = require_recorded_approval(target, reminder_id, expected_hash=expected_hash)
     require_single_item_approval(
         reminder_id,
         "Live WhatsApp send",
         expected_hash=expected_hash,
         provided_hash=content_hash,
-        staged_or_approved_at=target.get("created_at", ""),
+        approved_at=approved_at,
     )
 
     e = env if env is not None else load_env()
@@ -667,7 +670,7 @@ def main() -> int:
     parser.add_argument(
         "--action",
         required=True,
-        choices=["plan", "preview", "record-opt-out", "send-approved"],
+        choices=["plan", "preview", "record-opt-out", "approve", "send-approved"],
     )
     parser.add_argument("--orders-csv", default="", help="Opted-in orders CSV with opt_in_source & opt_in_timestamp")
     parser.add_argument("--as-of", default="", help="Reference date YYYY-MM-DD (default: today UTC)")
@@ -697,6 +700,20 @@ def main() -> int:
         rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
         for r in rows:
             print(f"- {r['reminder_id']} | hash={r['content_hash']} | +{r['phone_e164']} | {r['product_name']}")
+        return 0
+
+    if args.action == "approve":
+        rows = read_csv_rows(QUEUE_CSV, QUEUE_HEADERS)
+        target = next((r for r in rows if r.get("reminder_id") == args.reminder_id), None)
+        if not target:
+            raise KeyError(f"Reminder '{args.reminder_id}' not found.")
+        if target.get("approval_status") not in {"PENDING_APPROVAL", "APPROVED"}:
+            raise ValueError(f"Reminder '{args.reminder_id}' cannot be approved in status '{target.get('approval_status')}'.")
+        payload = build_meta_template_payload(target)
+        print(f"To: +{target.get('phone_e164')}\n{render_payload_preview(payload)}")
+        record_approval(target, args.reminder_id, "WhatsApp send", expected_hash=compute_content_hash(payload), provided_hash=args.content_hash)
+        write_csv_rows(QUEUE_CSV, QUEUE_HEADERS, rows)
+        print(json.dumps({"ok": True, "reminder_id": args.reminder_id, "approval_status": "APPROVED"}, indent=2))
         return 0
 
     if args.action == "send-approved":

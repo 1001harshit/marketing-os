@@ -16,7 +16,7 @@ Run one consolidated Docker check:
 ```bash
 # Start Docker Interactive HQ Server if not already running on port 8765
 docker ps --filter "name=brand-studio-hq" --format "{{.Names}}" | grep -q brand-studio-hq || \
-  docker run -d --rm --name brand-studio-hq -p 8765:8765 -v "$PWD:/workspace" -w /workspace brand-studio-devcontainer:latest python scripts/hq_server.py
+  docker run -d --rm --name brand-studio-hq -p 127.0.0.1:8765:8765 -v "$PWD:/workspace" -w /workspace brand-studio-devcontainer:latest python scripts/hq_server.py --host 0.0.0.0
 
 # Consume Local HQ feedback, run read-only health check, rebuild HQ HTML & check brand readiness
 docker run --rm -v "$PWD:/workspace" -w /workspace brand-studio-devcontainer:latest bash -c "

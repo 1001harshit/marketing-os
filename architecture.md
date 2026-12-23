@@ -25,7 +25,7 @@ flowchart TB
         P3["Pod 3: execution-pod\n(Website/CRO Ops → Media Planner · PAUSED T3 / Owner T4 → Performance Analyst)"]
     end
 
-    subgraph Tier3["Tier 3 — 13 Standalone Specialist Tools & Docker Engines"]
+    subgraph Tier3["Tier 3 — 15 Standalone Specialist Tools & Docker Engines"]
         ENG["Docker Engines (engines/ & scripts/)\nPillow · FFmpeg · 51 ONNX Video FX · Kokoro · Faster-Whisper · Chromium · Hallmark"]
         BRAIN["Brand Brain & Persistent Memory\nbrand/ (tokens, DESIGN.md, VOICE.md, reviews.md, inputs/) · brand/memory/ · ops/"]
     end
@@ -73,7 +73,7 @@ brand-marketing-studio/
 │   ├── assets/                       # logo/, fonts/, packaging_hd/, products/<sku>/
 │   └── inputs/                       # Zero-code drop folders (ceo/, strategist/, graphic_designer/, video_editor/, social_and_copy/, paid_ads/, whatsapp/)
 │
-├── .agents/skills/                   # Single canonical folder for all 21 skills (Gemini, Claude Code & Codex)
+├── .agents/skills/                   # Single canonical folder for all 23 skills (Gemini, Claude Code & Codex)
 ├── engines/                          # Docker Pillow, FFmpeg, 51 ONNX Video FX, Kokoro/Whisper audio & visual_diff
 ├── scripts/                          # ops.py, hq_server.py, build_hq.py, onboard_brand.py, red_flag_watch.py, Meta/Shopify/WA/VOC/CRO CLIs & tests/
 ├── docs/                             # SKILL_MAP.md, ORCHESTRATION_GUIDE.md, orchestration_map.html, assets/, setup guides

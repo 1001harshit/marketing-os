@@ -43,9 +43,9 @@ Show the staged `post_id`, media path, platform(s), schedule time, and final cap
 - **Instagram** Graph API requires a **public HTTPS URL** (`--public-url`, or pass `--auto-shopify-cdn` to upload into Admin **Content -> Files** CDN without publishing anything on the website storefront) and publishes immediately when `publish-approved` is called (no native IG draft API).
 - If `PUB-WHEN` is **Stage only**, stop here (`PENDING_APPROVAL`).
 - If **Schedule / Publish**, **wait for explicit user confirmation** in this session, then run:
-  1. `--action approve --post-id <POST-ID>`
-  2. `--action publish-approved --post-id <POST-ID> --dry-run` (optional pre-flight validation)
-  3. `--action publish-approved --post-id <POST-ID> --confirm-live` (only after final yes!)
+  1. The user approves it in their own terminal: `docker run -it ... --action approve --post-id <POST-ID> --content-hash <HASH>` (they type the phrase shown; never do this for them)
+  2. `--action publish-approved --post-id <POST-ID> --content-hash <HASH> --dry-run` (optional pre-flight validation)
+  3. `--action publish-approved --post-id <POST-ID> --content-hash <HASH> --confirm-live` (only after final yes!)
 
 ---
 

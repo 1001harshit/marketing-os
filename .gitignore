@@ -15,6 +15,15 @@ __pycache__/
 *.pyc
 .claude/skills/
 
+# Client workspaces, audit results and customer files
+/clients/
+/outputs/aeo/
+/outputs/local/
+/brand/inputs/local/
+/brand/aeo.json
+/brand/aeo_prompts.json
+/brand/gbp.json
+
 # Customer PII & WhatsApp Delivery Queues/Logs (keep stub samples only)
 brand/inputs/whatsapp/*live*.csv
 brand/inputs/whatsapp/*customer*.csv

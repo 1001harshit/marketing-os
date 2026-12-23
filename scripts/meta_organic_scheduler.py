@@ -29,6 +29,7 @@ if str(ROOT / "scripts") not in sys.path:
 
 from compliance_check import assert_copy_compliant, assert_not_placeholder  # noqa: E402
 from http_client import AmbiguousDeliveryError, meta_graph_url, request_with_retry, upload_file_bytes  # noqa: E402
+from approval_record import APPROVAL_FIELDS, record_approval, require_recorded_approval  # noqa: E402
 from human_gate import compute_content_hash, require_single_item_approval  # noqa: E402
 import paths as studio_paths  # noqa: E402
 
@@ -40,6 +41,7 @@ QUEUE_HEADERS = [
     "media_type", "local_media_path", "public_media_url", "caption",
     "content_hash", "approval_status", "fb_review_mode",
     "fb_post_id", "ig_post_id", "meta_post_ids", "preview_notes",
+    *APPROVAL_FIELDS,
 ]
 
 LEGACY_TZ_ALIASES = {
@@ -366,6 +368,7 @@ def execute_publish_due_ig(
             raise PermissionError(
                 f"Content hash mismatch for due IG post '{post_id}'. Supply the exact --content-hash from the staged preview."
             )
+        require_recorded_approval(target, post_id, expected_hash=expected_hash)
         if sched_ts and (now_ts - sched_ts) > 3600:
             raise PermissionError(
                 f"Scheduled IG post '{post_id}' is more than 60 minutes past its scheduled time '{sched_raw}'. Re-stage or re-approve before publishing."
@@ -451,12 +454,13 @@ def execute_publish_approved(
 
     expected_hash = post_payload_fingerprint(target)
     if not dry_run:
+        approved_at = require_recorded_approval(target, post_id, expected_hash=expected_hash)
         require_single_item_approval(
             post_id,
             "Live organic social publish",
             expected_hash=expected_hash,
             provided_hash=content_hash,
-            staged_or_approved_at=target.get("created_at", ""),
+            approved_at=approved_at,
         )
 
     token = e.get("META_ACCESS_TOKEN", "")
@@ -563,7 +567,7 @@ def execute_publish_approved(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Hardened Instagram & Facebook Organic Scheduler.")
-    parser.add_argument("--action", required=True, choices=["stage", "push-fb-draft", "publish-approved", "publish-due-ig"])
+    parser.add_argument("--action", required=True, choices=["stage", "push-fb-draft", "approve", "publish-approved", "publish-due-ig"])
     parser.add_argument("--post-id", default="")
     parser.add_argument("--content-hash", default="", help="12-char SHA-256 hash shown when staged")
     parser.add_argument("--sku-id", default="hero-product-a")
@@ -617,6 +621,20 @@ def main() -> int:
         rows.append(row)
         write_queue(rows)
         print(json.dumps({"ok": True, "post_id": post_id, "content_hash": row["content_hash"]}, indent=2))
+        return 0
+
+    if args.action == "approve":
+        rows = read_queue()
+        target = next((r for r in rows if r.get("post_id") == args.post_id), None)
+        if not target:
+            raise KeyError(f"Post ID '{args.post_id}' not found.")
+        if target.get("approval_status") not in {"PENDING_APPROVAL", "APPROVED", "QUEUED_SHORT_WINDOW", "FAILED"}:
+            raise ValueError(f"Post '{args.post_id}' cannot be approved in status '{target.get('approval_status')}'.")
+        for field in ("platforms", "scheduled_time", "local_media_path", "public_media_url", "caption"):
+            print(f"{field}: {target.get(field, '')}")
+        record_approval(target, args.post_id, "Organic social publish", expected_hash=post_payload_fingerprint(target), provided_hash=args.content_hash)
+        write_queue(rows)
+        print(json.dumps({"ok": True, "post_id": args.post_id, "approval_status": "APPROVED"}, indent=2))
         return 0
 
     if args.action == "publish-approved":

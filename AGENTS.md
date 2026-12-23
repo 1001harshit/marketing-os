@@ -13,7 +13,7 @@ Users can operate it in **two flexible ways**:
    - **Pod 1 — `strategy-pod`** *(Market Researcher, Business Analyst, Shared AI Creative Strategist, Growth Planner, Blind Red-Team Reviewer)*
    - **Pod 2 — `creative-pod`** *(Shared AI Creative Strategist → Copywriter → Graphic Designer ∥ Video Maker → Blind Brand Critic)*
    - **Pod 3 — `execution-pod`** *(Website/CRO Ops → Media Planner → Performance Analyst)*
-2. **Direct Specialist Tool Mode:** Invoke any of the **13 lower-level tool skills** directly for a quick image, Reel, 51-effect talking-head video, anti-slop storefront prototype, humanized copy pass, trend scrape, Meta Ads staging, Shopify audit, or WhatsApp preview.
+2. **Direct Specialist Tool Mode:** Invoke any of the **15 lower-level tool skills** directly for a quick image, Reel, 51-effect talking-head video, anti-slop storefront prototype, humanized copy pass, trend scrape, Meta Ads staging, Shopify audit, or WhatsApp preview.
 
 > **No Forced Cadence or Rigid Splits:** There is no hardcoded sprint meeting structure or acquisition/retention ratio. Each company chooses its own goals, channel mix, and cadence.
 
@@ -54,7 +54,7 @@ Full routing table: [`docs/SKILL_MAP.md`](docs/SKILL_MAP.md).
 
 - **Tier 1 — Front Door & Operations:** `studio-start`, `brand-setup`, `team-intake`, `red-flag-watch`, `studio-hq-sync` *(optional Drive connector)*
 - **Tier 2 — 3 Independent Pods:** `strategy-pod`, `creative-pod`, `execution-pod`
-- **Tier 3 — 13 Standalone Specialist Tools:** `image-creator`, `video-creator`, `video-effects`, `hallmark`, `caption-writer`, `humanizer`, `trend-hook-extractor`, `paid-ads-creative`, `paid-ads-campaign`, `social-publisher`, `whatsapp-broadcaster`, `campaign-analytics`, `shopify-store`
+- **Tier 3 — 15 Standalone Specialist Tools:** `ai-visibility`, `local-presence`, `image-creator`, `video-creator`, `video-effects`, `hallmark`, `caption-writer`, `humanizer`, `trend-hook-extractor`, `paid-ads-creative`, `paid-ads-campaign`, `social-publisher`, `whatsapp-broadcaster`, `campaign-analytics`, `shopify-store`
 
 ---
 
@@ -65,6 +65,12 @@ docker run --rm -v "$PWD:/workspace" -w /workspace brand-studio-devcontainer:lat
   python scripts/onboard_brand.py --interactive
 ```
 Or simply open this repository in your AI agent and type **`start`** — `studio-start` will detect an unconfigured brand and guide you through the 6-Pillar Brand Onboarding Wizard (or let you inspect the pre-loaded Demo Brand run in Local HQ at `http://localhost:8765`). See [`ONBOARDING.md`](ONBOARDING.md).
+
+---
+
+### Several clients, or local businesses
+
+Create each client with `scripts/new_client.py` and run every command through `scripts/client.sh <client> ...`. Read and write only `clients/<client>/` for that work, never the root `brand/`, `ops/` or `outputs/`, and never open another client's folder. See [`docs/LOCAL_CLIENTS.md`](docs/LOCAL_CLIENTS.md).
 
 ---
 

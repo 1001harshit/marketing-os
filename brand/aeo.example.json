@@ -1,0 +1,26 @@
+{
+  "name": "Example Dental Care",
+  "aliases": ["Example Dental"],
+  "website": "https://dental.example.com",
+  "phone": "+91 98765 43210",
+  "category": "dentist",
+  "schema_type": "Dentist",
+  "description": "Example Dental Care is a family dental clinic in Andheri West, Mumbai.",
+  "address": { "street": "12 Example Road, Andheri West", "postal_code": "400053" },
+  "city": "Mumbai",
+  "region": "Maharashtra",
+  "country": "IN",
+  "areas": ["Andheri West", "Versova"],
+  "services": ["root canal treatment", "dental implants"],
+  "opening_hours": ["Mo-Sa 10:00-19:00"],
+  "price_range": "",
+  "profiles": [],
+  "faqs": [
+    { "q": "Do I need an appointment?", "a": "Appointments are recommended. Walk-ins are seen when a slot is free." }
+  ],
+  "competitors": [
+    { "name": "Sample Smile Studio", "aliases": [] },
+    { "name": "Demo Dental Hub", "aliases": [] }
+  ],
+  "extra_questions": []
+}

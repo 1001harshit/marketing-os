@@ -45,6 +45,17 @@ from engines.common.layout import IMAGE_ASPECTS  # noqa: E402
 from engines.image import render_designs  # noqa: E402
 
 
+def _approved(row: dict, content_hash: str) -> dict:
+    """Stamp the approval a human would have recorded with --action approve."""
+    row.update(
+        approved_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        approved_hash=content_hash,
+        approved_via="TTY_INTERACTIVE_VERIFIED",
+        approval_status=row.get("approval_status") if row.get("approval_status") == "IG_QUEUED_FOR_SCHEDULED_TIME" else "APPROVED",
+    )
+    return row
+
+
 class TestRound2MoneyAndSafety(unittest.TestCase):
     # --- #1 Phone Normalization & Skip-and-Report ---
     def test_01_phone_cases_and_ambiguous_11_digit_rejected(self) -> None:
@@ -176,6 +187,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             self.assertEqual(len(skipped), 3)
 
             # Save queue & verify template check is NEVER skipped when WABA ID is missing or template unapproved
+            _approved(planned[0], planned[0]["content_hash"])
             whatsapp_repurchase.write_csv_rows(queue_csv, whatsapp_repurchase.QUEUE_HEADERS, planned)
             rem_id = planned[0]["reminder_id"]
             c_hash = planned[0]["content_hash"]
@@ -419,7 +431,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 "preview_notes": "",
             }
             row["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row)
-            meta_organic_scheduler.write_queue([row], qcsv)
+            meta_organic_scheduler.write_queue([_approved(row, row["content_hash"])], qcsv)
 
             ig_mock = mock.MagicMock()
             out = meta_organic_scheduler.execute_publish_approved(
@@ -440,12 +452,13 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             short_str = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M UTC")
             row_short = dict(row, post_id="POST-SHORT-1", scheduled_time=short_str, fb_post_id="", ig_post_id="", approval_status="PENDING_APPROVAL")
             row_short["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_short)
-            meta_organic_scheduler.write_queue([row_short], qcsv)
+            meta_organic_scheduler.write_queue([_approved(row_short, row_short["content_hash"])], qcsv)
             out_short = meta_organic_scheduler.execute_publish_approved(
                 "POST-SHORT-1",
                 content_hash=row_short["content_hash"],
                 queue_csv=qcsv,
                 env={"META_ACCESS_TOKEN": "tok", "BRAND_TIMEZONE": "UTC"},
+                id_discoverer=lambda *a, **kw: ("pg1", "ptok", "ig1"),
             )
             self.assertEqual(out_short["status"], "QUEUED_SHORT_WINDOW")
 
@@ -453,7 +466,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             due_str = (datetime.now(timezone.utc) - timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M UTC")
             row_due = dict(row, post_id="POST-DUE-IG", scheduled_time=due_str, fb_post_id="FB:998877", ig_post_id="", approval_status="IG_QUEUED_FOR_SCHEDULED_TIME")
             row_due["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_due)
-            meta_organic_scheduler.write_queue([row_due], qcsv)
+            meta_organic_scheduler.write_queue([_approved(row_due, row_due["content_hash"])], qcsv)
             out_due = meta_organic_scheduler.execute_publish_due_ig(
                 "POST-DUE-IG",
                 content_hash=row_due["content_hash"],
@@ -872,7 +885,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
                 "preview_notes": "",
             }
             row_fb["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_fb)
-            meta_organic_scheduler.write_queue([row_fb], qcsv)
+            meta_organic_scheduler.write_queue([_approved(row_fb, row_fb["content_hash"])], qcsv)
 
             # Case A: drop after send, reconciler finds live post -> saved cleanly, zero duplicate
             res_rec = meta_organic_scheduler.execute_publish_approved(
@@ -890,7 +903,7 @@ class TestRound2MoneyAndSafety(unittest.TestCase):
             # Case B: drop after send, reconciler finds nothing -> marked FB_UNKNOWN_VERIFY_IN_META & rerun refuses double-post
             row_fb2 = dict(row_fb, post_id="POST-FB-UNK", fb_post_id="", approval_status="PENDING_APPROVAL")
             row_fb2["content_hash"] = meta_organic_scheduler.post_payload_fingerprint(row_fb2)
-            meta_organic_scheduler.write_queue([row_fb2], qcsv)
+            meta_organic_scheduler.write_queue([_approved(row_fb2, row_fb2["content_hash"])], qcsv)
             m_fb = mock.MagicMock(side_effect=http_client.AmbiguousDeliveryError("reset"))
             with self.assertRaises(http_client.AmbiguousDeliveryError):
                 meta_organic_scheduler.execute_publish_approved(

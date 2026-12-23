@@ -68,8 +68,8 @@ docker build -t brand-studio-devcontainer:latest -f .devcontainer/Dockerfile .
 ### 2. Preview the Live Demo Brand in Interactive Local HQ *(30 Seconds)*
 A fictional demo run (`Acme Care — Hero Product A`) is pre-loaded so you can explore `RUN.json`, `thinking.md` traces, `v1 ↔ v2` visual diffs, and `@Agent` feedback immediately:
 ```bash
-docker run -d --rm --name brand-studio-hq -p 8765:8765 -v "$PWD:/workspace" -w /workspace \
-  brand-studio-devcontainer:latest python scripts/hq_server.py
+docker run -d --rm --name brand-studio-hq -p 127.0.0.1:8765:8765 -v "$PWD:/workspace" -w /workspace \
+  brand-studio-devcontainer:latest python scripts/hq_server.py --host 0.0.0.0
 ```
 Open **`http://localhost:8765`** in your browser (or open [`ops/hq.html`](ops/hq.html) directly).
 
@@ -120,9 +120,9 @@ docker run --rm -it -v "$PWD:/workspace" -w /workspace brand-studio-devcontainer
 | **[`ONBOARDING.md`](ONBOARDING.md)** | 5-minute Docker setup, Local HQ Demo, `.env.example`, and 6-Pillar Brand Setup |
 | **[`docs/ORCHESTRATION_GUIDE.md`](docs/ORCHESTRATION_GUIDE.md)** | Deep dive into the 3 Pods, blind critics, surgical `v1 → v2` diffs & `T1–T4` gates |
 | **[`docs/playbooks/`](docs/playbooks/)** | 1-page zero-code guides for [`ceo.md`](docs/playbooks/ceo.md), [`strategist.md`](docs/playbooks/strategist.md), [`graphic_designer.md`](docs/playbooks/graphic_designer.md), and [`video_editor.md`](docs/playbooks/video_editor.md) |
-| **[`docs/orchestration_map.html`](docs/orchestration_map.html)** | Interactive visual diagram of all 3 Pods, handoffs & 13 standalone tools |
+| **[`docs/orchestration_map.html`](docs/orchestration_map.html)** | Interactive visual diagram of all 3 Pods, handoffs & 15 standalone tools |
 | **[`ops/PROTOCOL.md`](ops/PROTOCOL.md)** & **[`ops/agents/ROSTER.md`](ops/agents/ROSTER.md)** | Canonical orchestration contract & all 13 independent subagent handbooks |
-| **[`docs/SKILL_MAP.md`](docs/SKILL_MAP.md)** | Complete routing table for all 21 skills (Tier 1 Ops, Tier 2 Pods, Tier 3 Tools) |
+| **[`docs/SKILL_MAP.md`](docs/SKILL_MAP.md)** | Complete routing table for all 23 skills (Tier 1 Ops, Tier 2 Pods, Tier 3 Tools) |
 | **[`docs/MCP_AND_CONNECTORS.md`](docs/MCP_AND_CONNECTORS.md)** | Optional Meta, Shopify, WhatsApp, Apify, Canva & Google Drive connector setup |
 | **[`architecture.md`](architecture.md)** & **[`decisions.md`](decisions.md)** | Technical architecture spec & blank Decision Log template for your team |
 

@@ -59,13 +59,11 @@ Show the user:
 - Staged `reminder_id`(s) (`outputs/whatsapp_repurchase_queue.csv`, status `PENDING_APPROVAL`)
 
 Never send live messages without explicit approval:
-1. Approve selected IDs: `--action approve --reminder-id <IDs>` (or `--all-pending`)
+1. The user approves one item at a time in their own terminal: `docker run -it ... --action approve --reminder-id <ID> --content-hash <HASH>` (they type the phrase shown; never do this for them)
 2. Validate safely:
-   - Offline mock send: `--action send-approved --mock`
-   - Payload check only: `--action send-approved --dry-run`
+   - Offline mock send: `--action send-approved --reminder-id <ID> --mock`
 3. **Live Cloud API send (explicit confirmation required + `.env` configured):**
-   - Check connection first: `--action verify` (never read or print `.env`)
-   - Only after explicit final confirmation in chat: `--action send-approved --confirm-live`
+   - Only after explicit final confirmation in chat: `--action send-approved --reminder-id <ID> --content-hash <HASH> --confirm-live`
 
 ---
 

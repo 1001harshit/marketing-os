@@ -26,10 +26,12 @@ Brand Marketing Studio is organized into **3 clear tiers** ([`ops/PROTOCOL.md`](
 
 ---
 
-## Tier 3 — 13 Standalone Specialist Tool Skills (Used by Pods OR Directly by You)
+## Tier 3 — 15 Standalone Specialist Tool Skills (Used by Pods OR Directly by You)
 
 | Skill | Role | Direct Prompt Example | Primary Outputs |
 |---|---|---|---|
+| **`ai-visibility`** | AI visibility audits, tracking and website fixes for local businesses | *"Run an AI visibility audit for Smile Dental"* | `outputs/aeo/runs/*/report.html`, `llms.txt`, schema |
+| **`local-presence`** | Google Business Profile checks, review requests and reply drafts | *"Check Smile Dental's Google profile"* | `outputs/local/*` |
 | **`image-creator`** | Static posts & carousels (`4:5`, `1:1`, `9:16`, `1.91:1`) using real cutouts | *"Create 4:5 Instagram images for Hero Product A"* | `design_*.png`, `hybrid_hero.png`, optional Canva sync |
 | **`video-creator`** | Reels, Shorts & video ads (`9:16`, `4:5`, `1:1`, `16:9`) inside safe zones | *"Make a 9:16 Reel for Hero Product A"* | `reel_option_1/2.mp4` + `gemini_video_prompt.md` |
 | **`video-effects`** | Add any of **51 face-tracking & person-segmented effects** in Docker | *"Add glitter-spotlight and checklist effects to my founder clip"* | `--still` QA frames + `*_effects.mp4` |
